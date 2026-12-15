@@ -15,12 +15,12 @@ pollster = "0.4"
 thiserror = "2"
 
 [workspace.dependencies.tile-render-shared]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [workspace.dependencies.tile-render]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [workspace.dependencies.viewer-spirv]
 path = "crates/viewer-spirv"
@@ -52,9 +52,9 @@ opt-level = 2
 [patch.crates-io]
 
 [patch.crates-io.wgpu-hal]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [patch.crates-io.winit]
-git = "ssh://git@github.com/sirati/pointer-control-rs.git"
-rev = "10c22945ee0a9c23084cb85035a1ee44432cabd5"
+git = "https://github.com/sirati/pointer-control-rs.git"
+rev = "65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
