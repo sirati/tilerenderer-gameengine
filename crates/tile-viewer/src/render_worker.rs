@@ -26,6 +26,10 @@ pub(crate) struct Init {
     pub through: u64,
     pub profile: bool,
     pub bitmap: bool,
+    pub pipeline_cache_path: Option<std::path::PathBuf>,
+    pub initial_atlas_reserve: (u32, u32),
+    pub startup_transfer_budget: u64,
+    pub shared_assets: Assets,
     pub wake_main: Arc<dyn Fn() + Send + Sync>,
 }
 #[derive(Clone)]
@@ -65,6 +69,7 @@ pub(crate) struct Frame {
     pub clear: [u8; 4],
     pub present: Present,
     pub patches: Vec<scene::Patch>,
+    #[allow(dead_code)]
     pub background: tile_render::BackgroundSampling,
     pub main_prepare: Duration,
 }
@@ -88,6 +93,7 @@ pub(crate) enum Event {
     Presented {
         id: u64,
         worker_prepare: Duration,
+        #[allow(dead_code)]
         rendered: bool,
     },
     Bitmap {
@@ -96,6 +102,7 @@ pub(crate) enum Event {
         height: u32,
         pixels: Vec<u32>,
         worker_prepare: Duration,
+        #[allow(dead_code)]
         rendered: bool,
     },
     Retry {
@@ -362,6 +369,12 @@ struct State {
     gpu_profile: Option<crate::profile::Profile>,
     /// Called just before each actual presentation ([`present_notify`]).
     notify_present: Option<PresentNotify>,
+    pipeline_cache_path: Option<std::path::PathBuf>,
+    pipeline_cache_hash: u64,
+    pipeline_cache_saved: bool,
+    initial_atlas_reserve: (u32, u32),
+    startup_transfer_budget: u64,
+    presented: bool,
 }
 /// Cumulative application counters. Surface presentation is queued by the GPU
 /// actor; `presented` means its matching completion was committed by the UI.
@@ -566,6 +579,10 @@ fn run(init: Init, shared: &Shared) -> Result<(), String> {
                     }
                 }
                 complete_frame(frame, completion, shared);
+                if state.presented && !state.pipeline_cache_saved {
+                    state.save_pipeline_cache();
+                    state.pipeline_cache_saved = true;
+                }
             }
         }
         while let Some((id, at)) = shared.completions.try_recv() {
@@ -580,6 +597,7 @@ fn run(init: Init, shared: &Shared) -> Result<(), String> {
         // This actor alone parks. The main event loop never waits for it.
         shared.wake.wait(Duration::from_millis(4));
     }
+    state.save_pipeline_cache();
     Ok(())
 }
 /// Device timestamp gaps include presentation pacing, uploads and other queue
@@ -653,10 +671,11 @@ impl State {
         if init.bitmap && !cfg!(target_os = "macos") {
             return Err("bitmap diagnostic presentation requires macOS".into());
         }
-        let instance = wgpu::Instance::new(tile_render::gpu::instance_descriptor());
-        let surface = if init.bitmap {
-            None
-        } else {
+        let mut instance = wgpu::Instance::new(tile_render::gpu::instance_descriptor());
+        let request_surface = |instance: &wgpu::Instance| -> Result<Option<wgpu::Surface<'static>>, String> {
+            if init.bitmap {
+                return Ok(None);
+            }
             shared.reply(Event::SurfaceNeeded {
                 instance: instance.clone(),
             });
@@ -665,15 +684,26 @@ impl State {
                     return Err("GPU initialization cancelled".into());
                 }
                 if let Some(surface) = shared.surfaces.try_recv() {
-                    break Some(surface?);
+                    return Ok(Some(surface?));
                 }
                 shared.wake.wait(Duration::from_millis(4));
             }
         };
+        let mut surface = request_surface(&instance)?;
+        let adapter = match pollster::block_on(tile_render::gpu::select_adapter(&instance, surface.as_ref(), None)) {
+            Ok(adapter) => adapter,
+            Err(tile_render::gpu::GpuError::NoAdapter(_)) if tile_render::gpu::should_fallback_backends() => {
+                log::warn!("viewer: no Vulkan adapter available; falling back to all wgpu backends");
+                instance = wgpu::Instance::new(tile_render::gpu::fallback_instance_descriptor());
+                surface = request_surface(&instance)?;
+                pollster::block_on(tile_render::gpu::select_adapter(&instance, surface.as_ref(), None))
+                    .map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        init.shared_assets
+            .set_max_texture_dimension(adapter.limits().max_texture_dimension_2d);
         let (adapter, device, queue, config) = pollster::block_on(async {
-            let adapter = tile_render::gpu::select_adapter(&instance, surface.as_ref(), None)
-                .await
-                .map_err(|e| e.to_string())?;
             if let Some(surface) = &surface {
                 match crate::show_with(
                     surface,
@@ -718,6 +748,8 @@ impl State {
                 Ok((adapter, device, queue, config))
             }
         })?;
+        init.shared_assets
+            .set_max_texture_dimension(adapter.limits().max_texture_dimension_2d);
         log::info!("viewer GPU worker adapter: {:?}", adapter.get_info());
         let present_modes = surface.as_ref().map_or_else(
             || vec![wgpu::PresentMode::Fifo],
@@ -725,10 +757,27 @@ impl State {
         );
         let software = init.bitmap || adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let mut renderer = TileRenderer::new(&device, config.format, init.shaders);
+        let pipeline_cache_path = init.pipeline_cache_path.clone().or_else(|| {
+            std::env::var_os("TILE_RENDER_PIPELINE_CACHE")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        let pipeline_cache_hash = tile_render::gpu::shader_fingerprint(&init.shaders);
+        if let Some(path) = &pipeline_cache_path {
+            if let Some(cache) =
+                tile_render::gpu::load_pipeline_cache(&device, path, pipeline_cache_hash)
+            {
+                renderer.set_pipeline_cache(cache);
+            }
+        }
         if init.profile {
             renderer.enable_timing(&device, &queue);
         }
-        renderer.set_atlas(&device, &queue, &init.initial.atlas);
+        if init.base > 0 && init.initial_atlas_reserve != (0, 0) {
+            renderer.set_atlas_with_room(&device, &queue, &init.initial.atlas, init.initial_atlas_reserve);
+        } else {
+            renderer.set_atlas(&device, &queue, &init.initial.atlas);
+        }
         let bitmap = init
             .bitmap
             .then(|| BitmapTarget::new(&device, &config))
@@ -771,7 +820,26 @@ impl State {
                 crate::profile::Profile::new("viewer GPU execution", Duration::from_secs(5))
             }),
             notify_present: Some(present_notify(init.window.clone())),
+            pipeline_cache_path,
+            pipeline_cache_hash,
+            pipeline_cache_saved: false,
+            initial_atlas_reserve: if init.base == 0 { init.initial_atlas_reserve } else { (0, 0) },
+            startup_transfer_budget: init.startup_transfer_budget.max(ATLAS_PART),
+            presented: false,
         })
+    }
+    fn save_pipeline_cache(&self) {
+        let Some(path) = &self.pipeline_cache_path else { return };
+        let Some(gpu) = &self.gpu else { return };
+        let Some(cache) = gpu.renderer.pipeline_cache() else { return };
+        if let Err(error) = tile_render::gpu::save_pipeline_cache(
+            &gpu.device,
+            cache,
+            path,
+            self.pipeline_cache_hash,
+        ) {
+            log::debug!("viewer: failed to save pipeline cache {}: {error}", path.display());
+        }
     }
     fn receive_art(&mut self, art: &ArtSnapshot) {
         let current = self.assets.generation();
@@ -1049,9 +1117,11 @@ impl State {
                 profile.add("present enqueue (host)", started.elapsed());
             }
             if let Some(d) = &mut self.diagnostics { d.present_enqueued += 1; }
+            self.presented = true;
             Some(Event::Presented { id: frame.id, worker_prepare, rendered })
         } else {
             if let Some(bitmap) = &mut gpu.bitmap { bitmap.begin(frame.id, worker_prepare, rendered); }
+            self.presented = true;
             None
         };
         if let Some(d) = &mut self.diagnostics { d.report_if_due(frame, gpu); }
@@ -1092,7 +1162,12 @@ impl State {
             }
             if self.preparing_art.is_none() {
                 let Some(compiled) = whole else { return false };
-                self.preparing_art = Some(PreparingArt::new(&gpu.renderer, version, compiled));
+                let mut preparing = PreparingArt::new(&gpu.renderer, version, compiled);
+                if self.initial_atlas_reserve != (0, 0) {
+                    preparing.reserve.0 = preparing.reserve.0.max(self.initial_atlas_reserve.0);
+                    preparing.reserve.1 = preparing.reserve.1.max(self.initial_atlas_reserve.1);
+                }
+                self.preparing_art = Some(preparing);
             }
             let preparing = self.preparing_art.as_mut().expect("created above");
             if preparing.failed {
@@ -1106,12 +1181,14 @@ impl State {
                 return false;
             }
             let target = self.target;
-            let ready = match preparing.advance(
+            let budget = if self.presented { ATLAS_PART } else { self.startup_transfer_budget };
+            let ready = match preparing.advance_with_budget(
                 &gpu.device,
                 &gpu.queue,
                 &gpu.renderer,
                 &mut self.assets,
                 target,
+                budget,
             ) {
                 Ok((bytes, ready)) => {
                     if let Some(profile) = &mut self.profile {
@@ -1166,6 +1243,7 @@ impl State {
             self.whole_version = version;
             self.assets_version = prepared.through;
             self.compatible_from = prepared.through;
+            self.initial_atlas_reserve = (0, 0);
             self.assets.uploaded(version, prepared.through);
             log::info!(
                 "viewer: new assets through generation {} ({} sprites, prepared over {} ms in {} frames)",
@@ -1199,10 +1277,11 @@ impl State {
         let Some(p) = self.pending_art.as_mut().filter(|p| !p.failed) else {
             return false;
         };
+        let budget = if self.presented { ATLAS_PART } else { self.startup_transfer_budget };
         if !p.started {
             match gpu
                 .renderer
-                .begin_atlas_transfer(&gpu.device, p.payload.source(), p.reserve)
+                .begin_atlas_transfer_with_batch(&gpu.device, p.payload.source(), (0, 0), p.reserve, budget)
             {
                 Ok(()) => p.started = true,
                 Err(AtlasTransferError::Busy) => return false,
@@ -1223,7 +1302,7 @@ impl State {
             &gpu.device,
             &gpu.queue,
             p.payload.source(),
-            ATLAS_PART,
+            budget,
         ) {
             Ok(progress) => {
                 if let Some(profile) = &mut self.profile {
@@ -1738,6 +1817,12 @@ mod tests {
             pending_art: None, preparing_art: None, target: 1,
             received_through: 1, art_error: None, profile: None, gpu_profile: None,
             notify_present: None,
+            pipeline_cache_path: None,
+            pipeline_cache_hash: 0,
+            pipeline_cache_saved: false,
+            initial_atlas_reserve: (0, 0),
+            startup_transfer_budget: ATLAS_PART,
+            presented: false,
         }
     }
 
@@ -1853,6 +1938,12 @@ mod tests {
                     profile: None,
                     gpu_profile: None,
                     notify_present: None,
+                    pipeline_cache_path: None,
+                    pipeline_cache_hash: 0,
+                    pipeline_cache_saved: false,
+                    initial_atlas_reserve: (0, 0),
+                    startup_transfer_budget: ATLAS_PART,
+                    presented: false,
                 };
                 // Window notifications: only for frames actually presented
                 // (a retried one would hold back Wayland redraws).

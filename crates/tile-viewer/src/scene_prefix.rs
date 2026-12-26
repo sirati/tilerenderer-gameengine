@@ -505,6 +505,7 @@ mod palette_tests {
 /// after committing `new`. Its world owns the old grid, layer lookup tables,
 /// sets and font outlines. The renderer still supplies sprite descriptors,
 /// atlas palettes, and name resolution for live patches.
+#[cfg(test)]
 pub(crate) fn preserves_render_prefix(old: &Compiled, new: &Compiled) -> bool {
     if old.atlas.page_size != new.atlas.page_size
         || old.atlas.named_palettes != new.atlas.named_palettes

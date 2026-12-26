@@ -703,24 +703,30 @@ impl Settings {
     /// Where application `app`'s settings are kept: `$<env>` (the variable
     /// named `env`), else `$XDG_CONFIG_HOME/<app>/settings.toml`, else
     /// `~/.config/<app>/settings.toml` (`%APPDATA%\<app>\settings.toml` on
-    /// Windows).
+    /// Windows). Empty environment variables are ignored.
     pub fn default_path_for(app: &str, env: &str) -> PathBuf {
-        if let Some(p) = std::env::var_os(env) {
+        let non_empty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+        if let Some(p) = non_empty(env) {
             return p.into();
         }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
+        let base = non_empty("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|| non_empty("APPDATA").map(PathBuf::from))
+            .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join(app).join("settings.toml")
     }
 
     /// The settings at `path`; defaults if there is no file.
     pub fn load(path: &Path) -> Result<Settings, SettingsError> {
+        Self::load_or(path, Settings::default)
+    }
+
+    /// The settings at `path`, falling back to `default()` if the file does not exist.
+    pub fn load_or(path: &Path, default: impl FnOnce() -> Settings) -> Result<Settings, SettingsError> {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).map_err(|e| SettingsError::Parse(path.into(), e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default()),
             Err(e) => Err(SettingsError::Io(path.into(), e)),
         }
     }
@@ -1137,5 +1143,22 @@ mod glass_dividers_tests {
         assert!(settings.set_control("layout.glass_dividers", &ControlValue::On(true)));
         assert!(settings.layout.glass_dividers);
         assert_eq!(toml::from_str::<Settings>(&toml::to_string(&settings).unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn load_or_uses_custom_default_when_missing() {
+        let missing = std::env::temp_dir().join(format!(
+            "viewer-settings-missing-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut custom = Settings::default();
+        custom.display.windowed = true;
+        custom.layout.glass_dividers = true;
+        let loaded = Settings::load_or(&missing, || custom.clone()).unwrap();
+        assert_eq!(loaded, custom);
+        // Empty env var must not yield an empty path.
+        let path = Settings::default_path_for("test-app", "VIEWER_SETTINGS_NONEXISTENT_EMPTY_CHECK");
+        assert!(path.ends_with(std::path::Path::new("test-app").join("settings.toml")), "{path:?}");
     }
 }

@@ -63,23 +63,36 @@ impl InputState {
             self.finger.clear();
             return;
         };
+        let scale = self.plan.map_or(1.0, |pl| pl.factor());
+        let (dx, dy) = (p.x / scale, p.y / scale);
         match phase {
             TouchPhase::Started => {
-                // (Right after the fingers left: the system's momentum.)
-                self.momentum = self.lifted.is_some_and(|t| now.saturating_duration_since(t) < MOMENTUM_GAP);
+                // On macOS a second gesture starting right after fingers lift
+                // is the system's own momentum; on other platforms treat quick
+                // consecutive swipes as live finger input.
+                self.momentum = cfg!(target_os = "macos") && self.lifted.is_some_and(|t| now.saturating_duration_since(t) < MOMENTUM_GAP);
                 self.lifted = None;
                 if !self.momentum {
                     self.finger.clear();
                     self.flick = None;
+                    if dx != 0.0 || dy != 0.0 {
+                        self.finger.push((now, (dx, dy)));
+                    }
                 }
             }
             TouchPhase::Moved if !self.momentum => {
-                self.finger.push((now, (p.x, p.y)));
+                self.finger.push((now, (dx, dy)));
                 self.finger.retain(|(t, _)| now.saturating_duration_since(*t) <= RELEASE_WINDOW * 2);
             }
             TouchPhase::Moved => {}
-            TouchPhase::Ended | TouchPhase::Cancelled if self.momentum => self.momentum = false,
-            TouchPhase::Ended | TouchPhase::Cancelled => {
+            TouchPhase::Cancelled => {
+                self.momentum = false;
+                self.lifted = None;
+                self.flick = None;
+                self.finger.clear();
+            }
+            TouchPhase::Ended if self.momentum => self.momentum = false,
+            TouchPhase::Ended => {
                 self.lifted = Some(now);
                 let recent: Vec<&(std::time::Instant, (f64, f64))> = self.finger.iter().filter(|(t, _)| now.saturating_duration_since(*t) <= RELEASE_WINDOW).collect();
                 if let Some(first) = recent.first() {
@@ -154,11 +167,12 @@ impl InputState {
         };
         if !amount.is_finite() { return vec![] }
         // Both axes as reported, unrounded, for the map (`Layout`; pixels
-        // in the window's, as the pointer's); the notches below stay as
-        // they were for the driver's interface.
+        // scaled into canvas pixels so pixel_scale stays 1:1 with the pointer);
+        // the notches below stay as they were for the driver's interface.
+        let plan_scale = self.plan.map_or(1.0, |pl| pl.factor());
         let (sx, sy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (f64::from(*x), f64::from(*y)),
-            MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
+            MouseScrollDelta::PixelDelta(p) => (p.x / plan_scale, p.y / plan_scale),
         };
         let milli = |v: f64| if v.is_finite() { (v * 1000.0).round().clamp(-1e9, 1e9) as i32 } else { 0 };
         let scroll = (milli(sx), milli(sy));
@@ -272,7 +286,14 @@ impl InputState {
                 };
                 self.key(code, event.state == ElementState::Pressed, text)
             }
-            WindowEvent::Focused(false) => { self.wheel_rest = 0.0; self.release_keys() },
+            WindowEvent::Focused(false) => {
+                self.wheel_rest = 0.0;
+                self.momentum = false;
+                self.lifted = None;
+                self.flick = None;
+                self.finger.clear();
+                self.release_keys()
+            }
             WindowEvent::CursorLeft { .. } => { self.wheel_rest = 0.0; vec![] },
             _ => vec![],
         }
@@ -358,12 +379,22 @@ mod tests {
         let (vx, vy) = s.take_flick().expect("a flick");
         assert!(vx == 0.0 && (vy - 1200.0).abs() < 150.0, "{vy}");
         assert!(s.take_flick().is_none(), "once");
-        // The system's momentum right after: marked, no new flick.
+        // The system's momentum right after: marked on macOS, no new flick.
         s.gesture(&px(0.0), TouchPhase::Started, ms(110));
-        assert!(s.scroll_momentum());
+        assert_eq!(s.scroll_momentum(), cfg!(target_os = "macos"));
         s.gesture(&px(9.0), TouchPhase::Moved, ms(120));
         s.gesture(&px(0.0), TouchPhase::Ended, ms(400));
         assert!(!s.scroll_momentum() && s.take_flick().is_none());
+        // Cancelled gestures never trigger a flick.
+        s.gesture(&px(12.0), TouchPhase::Started, ms(500));
+        for k in 1..=5 { s.gesture(&px(12.0), TouchPhase::Moved, ms(500 + 10 * k)); }
+        s.gesture(&px(0.0), TouchPhase::Cancelled, ms(560));
+        assert!(s.take_flick().is_none());
+        // PixelDelta scales to canvas pixels when a pixel-scaled plan is active.
+        let plan = crate::scaling::plan((1920, 1080), (960, 540), &viewer_settings::Resolution { pixel_scale: 2, ..Default::default() });
+        s.set_plan(plan);
+        let out = s.translate(&wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(-6.0, 4.0))));
+        assert_eq!(out[0], Input::Scroll { dx: -3000, dy: 2000, pixels: true, x: 0, y: 0 });
         // Fingers that stopped before leaving: no flick.
         s.gesture(&px(0.0), TouchPhase::Started, ms(1000));
         s.gesture(&px(12.0), TouchPhase::Moved, ms(1010));

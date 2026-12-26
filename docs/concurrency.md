@@ -60,7 +60,7 @@ end is the game's thread; `Latest` replaces it everywhere else.
  civ3r-opacity (answers which image-file regions are opaque for the UI
    |            mirror's compaction: tokio mpsc in, Latest out)
    |-- std/tokio channels --> civ3r-art, civ3r-fonts, civ3r-preview (own threads)
-   |-- viewer-transport client --> viewer-send / viewer-input (own threads)
+   |-- unixlib / in-process calls --> civ3r-native (host viewer and audio)
  civ3r-rt (tokio current-thread runtime): trace request server
  civ3r-log: the only writer of civ3-bridge.log
 ```
@@ -167,19 +167,16 @@ with the game's own exit; the rest of the teardown only frees memory and
 handles. No thread of ours is joined, no GPU device is torn down, no DLL
 detach runs. With the compatibility fallback
 the game's own exit runs on after the wait, with nothing of ours reading
-it. The same `Update::Close` closes the in-process viewer, the native
-library's viewer (Linux, macOS) and a separate viewer process.
+it. The same `Update::Close` closes the in-process viewer and the native
+library's viewer.
 
-## Viewer side (native viewer process, in-process viewer, transport)
+## Viewer side (in-process native viewer)
 
 | Where | Before | Now |
 |---|---|---|
-| viewer-transport client input, log | 2 × `Mutex<VecDeque>` | `Mailbox` (input bound kept; log keeps the newest `MAX_LOG`, first failure only) |
-| viewer-transport outgoing | `sync_channel(8)` | `Mailbox` + atomic count limit 8; writer thread parks, senders `unpark` it |
 | scene `Waker` | `Arc<Mutex<Option<Box<dyn Fn>>>>` | `Latest` of the callback; input channel is crossbeam; `Display::receive` parks, `Driver::send` unparks |
 | tile-viewer `Assets` slot (publisher thread and viewer thread) | `Arc<Mutex<Slot>>` | whole description in `Latest` with an epoch; growths and reservations in a `Mailbox` tagged with that epoch; the viewer thread owns an `ArtInbox` of what it has not applied |
 | tile-viewer cursor latency | `Arc<Mutex<Vec<f64>>>` | `Mailbox` from the GPU completion callback |
-| civ3r-viewer art queue, assets | `Mutex` + `Condvar`, `Mutex<Option<Assets>>` | crossbeam channel owned by the art worker; `OnceLock` |
 | civ3r-native viewer, profile, driver log, art, pending log | 5 × `Mutex` | `OnceLock`, `thread_local`, `Mailbox`, a local of the art thread, `Latest` take/put-back |
 | civ3r-native art queue | `Mutex` + `Condvar` | `Mailbox`; the art thread parks, pushes unpark it |
 | civ3-assets font sheets, notes, sizes, directory cache | 4 × `Mutex` | copy-on-write `Latest` maps (a race may compute an entry twice) |
@@ -188,14 +185,13 @@ Where a thread of ours waits for work that the game's thread may send, it
 parks (`std::thread::park`) and senders `unpark` it, which takes no lock;
 waking through a channel's own blocking receive would.
 
-Threads of the native viewer process: the main thread owns the winit/AppKit
-window, input, layout, OS cursor, scene metadata and softbuffer bitmap output.
-`viewer-gpu` owns the wgpu instance, adapter, device, queue, surface configuration
-and acquisition, renderer, atlas preparation, uploads, encoding and submission.
-`viewer-session` owns the socket's write side and the `Driver`;
-`viewer-receive` reads the socket; `viewer-art` grows the art and publishes
-it to `Assets`. `viewer-pointer` and, on macOS, `winit-pointer` handle the
-pointer (below).
+Threads of the in-process native viewer: the window thread owns the
+winit/AppKit window, input, layout, OS cursor, scene metadata and softbuffer
+bitmap output. `viewer-gpu` owns the wgpu instance, adapter, device, queue,
+surface configuration and acquisition, renderer, atlas preparation, uploads,
+encoding and submission. `civ3r-native`'s art thread grows the art and
+publishes it to `Assets`. `viewer-pointer` and, on macOS, `winit-pointer`
+handle the pointer (below).
 
 ### Pointer threads
 

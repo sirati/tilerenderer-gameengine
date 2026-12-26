@@ -780,6 +780,9 @@ pub struct Layout {
     pub zoom_mouse_below: u32,
     /// Whether the application supplied a view-effect renderer.
     pub effects_enabled: bool,
+    /// Outer halo ratio of the application's view effect (see
+    /// `tile_render::Shaders::effect_halo_ratio`).
+    pub effect_halo_ratio: f32,
     pub zoom_rounded: bool,
     pub zoom_glass: bool,
     /// The dividers drawn as glass bars (`dividers`).
@@ -1094,6 +1097,7 @@ impl Default for Layout {
             zoom_mouse_above: 100,
             zoom_mouse_below: 200,
             effects_enabled: true,
+            effect_halo_ratio: 0.28,
             zoom_rounded: true,
             zoom_glass: true,
             glass_dividers: false,
@@ -3180,7 +3184,7 @@ impl Layout {
                 }
                 push(&mut frame, camera);
             }
-            for (segment, bar) in dividers.glass_order() {
+            for (segment, bar) in dividers.glass_order_with_halo(self.effect_halo_ratio) {
                 if !take(1) {
                     break;
                 }

@@ -50,6 +50,11 @@ impl<L: ImageLoader, F: Fn() -> bool> ImageLoader for StopWhen<L, F> {
         self.inner.indexed(source, options)
     }
 
+    fn indexed_palettes(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<Vec<[u8; 4]>>>, String> {
+        self.check()?;
+        self.inner.indexed_palettes(source, options)
+    }
+
     fn palette(&self, source: &str, options: &toml::Table) -> Result<Vec<[u8; 4]>, String> {
         self.check()?;
         self.inner.palette(source, options)

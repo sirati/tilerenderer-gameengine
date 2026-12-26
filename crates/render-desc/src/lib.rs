@@ -37,11 +37,13 @@ mod fallback_font;
 /// Embedded GPU outline face for viewer warnings and confirmations.
 pub const FALLBACK_FONT: &str = "Viewer@fallback";
 
+pub mod cache;
 mod cancel;
 
 pub use cancel::{CANCELLED, StopWhen};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use serde::Deserialize;
 use tile_render::{AtlasBuilder, AtlasGrowth, Blend, Blit, BlitPixels, ColorModel, Grid, IndexImage, LayerSpec, Layout, RgbaImage, Shelves, SpriteId, SpriteSetId, SpriteSets};
@@ -112,6 +114,14 @@ pub trait ImageLoader {
         Ok(None)
     }
 
+    /// Optional fast path returning only the palettes of an indexed source under
+    /// `options` (for example `blank_loader`), avoiding a full pixel re-decode
+    /// when `sample_from = "box"` inspects the same indexed frames with different
+    /// transparency rules. `None` falls back to loading frames normally.
+    fn indexed_palettes(&self, _source: &str, _options: &toml::Table) -> Result<Option<Vec<Vec<[u8; 4]>>>, String> {
+        Ok(None)
+    }
+
     /// The colours of palette `source` (see [`Description::palettes`]): up to
     /// 256 RGBA8 entries, as the loader would draw an image's pixels of
     /// those colours (the same colour reduction).
@@ -134,8 +144,8 @@ pub struct IndexedFrame {
 /// frame's own palette row (frames of one palette sharing it).
 #[derive(Clone)]
 enum Frames {
-    Rgba(std::rc::Rc<Vec<RgbaImage>>),
-    Indexed { frames: std::rc::Rc<Vec<IndexedFrame>>, rows: Vec<std::sync::Arc<Vec<u32>>> },
+    Rgba(std::sync::Arc<Vec<RgbaImage>>),
+    Indexed { frames: std::sync::Arc<Vec<IndexedFrame>>, rows: Vec<std::sync::Arc<Vec<u32>>> },
 }
 
 impl Frames {
@@ -313,20 +323,22 @@ impl SheetCache {
 /// compile) or as blits of a growth (indexed sprites of the same pixels
 /// sharing them, own palette rows of the same colours shared), or (without
 /// pixels) their sizes only.
-struct Placer {
+struct Placer<'a> {
     pixels: bool,
     page_size: u32,
     target: Target,
     /// The id of the first sprite placed (a growth: after those before).
     first: u32,
-    /// The first sprite of each indexed sprite's pixels (also of earlier
-    /// compiles, for a growth).
+    /// Existing texel map referenced during a growth (never cloned on grow).
+    base_texels: Option<&'a HashMap<TexelKey, SpriteId>>,
+    /// Newly added indexed pixel keys (delta during a growth, full map on whole).
     texels: HashMap<TexelKey, SpriteId>,
     /// Palette rows: those of the table before (a growth), the rows this
     /// compile adds (a whole compile: row 0, then one per distinct
     /// colouring), and each colouring's row.
     row_base: u32,
     own: Vec<u32>,
+    base_rows: Option<&'a HashMap<std::sync::Arc<Vec<u32>>, u32>>,
     rows: HashMap<std::sync::Arc<Vec<u32>>, u32>,
     /// Sprite ids whose source art could not be placed, even though their
     /// transparent placeholders retain the normal numeric ids.
@@ -343,24 +355,26 @@ enum Target {
     Sizes(Vec<tile_render_shared::SpriteDesc>),
 }
 
-impl Placer {
-    fn new(page_size: u32, pixels: bool) -> Self {
-        Self {
+impl<'a> Placer<'a> {
+    fn new(page_size: u32, pixels: bool) -> Placer<'static> {
+        Placer {
             pixels,
             page_size,
             target: if pixels { Target::Atlas(AtlasBuilder::new(page_size)) } else { Target::Sizes(Vec::new()) },
             first: 0,
+            base_texels: None,
             texels: HashMap::new(),
             row_base: 0,
             own: tile_render::atlas::no_palettes(),
+            base_rows: None,
             rows: HashMap::new(),
             unavailable: BTreeSet::new(),
         }
     }
 
-    /// A placer for a growth of `growing`'s art, which has `first` sprites
-    /// and a palette table of `rows` rows.
-    fn growing(growing: &Growing, first: u32, rows: u32) -> Self {
+    /// A delta-only placer for a growth of `growing`'s art, borrowing existing
+    /// lookup maps instead of cloning them on every growth.
+    fn growing(growing: &'a Growing, first: u32, rows: u32) -> Self {
         Self {
             pixels: growing.pixels,
             page_size: growing.page_size,
@@ -370,10 +384,12 @@ impl Placer {
                 Target::Sizes(Vec::new())
             },
             first,
-            texels: growing.texels.clone(),
+            base_texels: Some(&growing.texels),
+            texels: HashMap::new(),
             row_base: rows,
             own: Vec::new(),
-            rows: growing.rows.clone(),
+            base_rows: Some(&growing.rows),
+            rows: HashMap::new(),
             unavailable: BTreeSet::new(),
         }
     }
@@ -463,7 +479,7 @@ impl Placer {
                 Target::Sizes(_) => unreachable!("pixels without pixels"),
             },
             Some(Cut::Indexed { image, row, key }) => {
-                let own = match self.rows.get(row) {
+                let own = match self.rows.get(row).or_else(|| self.base_rows.and_then(|b| b.get(row))) {
                     Some(&r) => r,
                     None => {
                         let r = self.row_base + (self.own.len() / tile_render_shared::PALETTE_SIZE as usize) as u32;
@@ -472,7 +488,7 @@ impl Placer {
                         r
                     }
                 };
-                let shared = self.texels.get(key).and_then(|&first| self.sprite(first, known));
+                let shared = self.texels.get(key).or_else(|| self.base_texels.and_then(|b| b.get(key))).and_then(|&first| self.sprite(first, known));
                 let id = match (shared, &mut self.target) {
                     (Some(s), _) => {
                         let desc = tile_render::atlas::sprite_at((s.page, s.atlas_x, s.atlas_y), (s.width, s.height), anchor);
@@ -524,6 +540,10 @@ pub struct Description {
     pub images: BTreeMap<String, ImageDesc>,
     #[serde(default)]
     pub sheets: BTreeMap<String, SheetDesc>,
+    /// Compact multi-glyph bitmap font sheets expanding to individual glyph
+    /// sheets (plus optional underline solids) without hundreds of TOML tables.
+    #[serde(default)]
+    pub font_sheets: BTreeMap<String, FontSheetDesc>,
     #[serde(default)]
     pub sets: BTreeMap<String, SetDesc>,
     #[serde(default)]
@@ -742,6 +762,22 @@ pub struct OutlineDesc {
     /// Smooth coverage mask in all four channels, for a tinted band.
     #[serde(default)]
     pub smooth: bool,
+}
+
+/// Compact bitmap font sheet declaration: one image plus a list of glyphs
+/// instead of hundreds of separate `[sheets.*]` tables.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontSheetDesc {
+    pub image: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub scaling: SheetScaling,
+    #[serde(default)]
+    pub sampling: Sampling,
+    /// Per-glyph entries `[index, x, y, width, height, anchor_x, anchor_y]`.
+    pub glyphs: Vec<[i32; 7]>,
 }
 
 /// One frame of a set: a sprite name, or `{ sheet, index }`-style shorthand
@@ -1186,46 +1222,216 @@ fn resize_fixed(image: &RgbaImage, (w, h): (u32, u32), [sx, sy]: [u32; 2], [ox, 
         ((u64::from(y) * u64::from(sy) + u64::from(oy)) >> 16) as u32))
 }
 
-/// The band `width` pixels wide outside `sprite`'s art (its opaque pixels
-/// and what they enclose), in `color`, on an image grown by `width` on
-/// every side.
+/// Exact `O(w * h)` separable Euclidean distance transform for `outline()`.
+///
+/// For `smooth == false`: exact integer squared Euclidean distance (`d^2 <= t^2 + t`).
+/// For `smooth == true`: exact squared distance to nearest opaque pixel square
+/// (`f(0) = 0`, `f(d) = (d - 0.5)^2` for `d >= 1`, separable convex function).
+fn edt_1d_row(opaque_row: &[bool], w: usize, smooth: bool, out: &mut [f32]) {
+    const INF: f32 = 1e20;
+    let mut dist = i32::MAX / 4;
+    for x in 0..w {
+        if opaque_row[x] {
+            dist = 0;
+        } else {
+            dist += 1;
+        }
+        out[x] = if dist >= i32::MAX / 8 {
+            INF
+        } else if dist == 0 {
+            0.0
+        } else if smooth {
+            let d = dist as f32 - 0.5;
+            d * d
+        } else {
+            (dist * dist) as f32
+        };
+    }
+    dist = i32::MAX / 4;
+    for x in (0..w).rev() {
+        if opaque_row[x] {
+            dist = 0;
+        } else {
+            dist += 1;
+        }
+        if dist < i32::MAX / 8 {
+            let val = if dist == 0 {
+                0.0
+            } else if smooth {
+                let d = dist as f32 - 0.5;
+                d * d
+            } else {
+                (dist * dist) as f32
+            };
+            if val < out[x] {
+                out[x] = val;
+            }
+        }
+    }
+}
+
+/// 1D column distance transform of `f[y] + cost(|y - q|)` using Felzenszwalb-
+/// Huttenlocher lower envelope for `cost(0) = 0`, `cost(d) = d^2` (`smooth=false`),
+/// and exact banded scan over `[-t..=t]` (width is small, `1..=16`) for
+/// `smooth=true` so floating-point precision matches the brute-force sum
+/// `(dx - 0.5)^2 + (dy - 0.5)^2` bit-for-bit.
 fn outline(sprite: &RgbaImage, width: u32, color: [u8; 4], smooth: bool) -> RgbaImage {
     let t = width as i32;
     let (w, h) = (sprite.width as i32 + 2 * t, sprite.height as i32 + 2 * t);
-    let opaque = |x: i32, y: i32| {
-        let (sx, sy) = (x - t, y - t);
-        sx >= 0 && sy >= 0 && sx < sprite.width as i32 && sy < sprite.height as i32 && sprite.get(sx as u32, sy as u32)[3] != 0
-    };
+    let (wu, hu) = (w as usize, h as usize);
+    let mut opaque_grid = vec![false; wu * hu];
+    for sy in 0..sprite.height as usize {
+        let src_row = &sprite.pixels[sy * sprite.width as usize..(sy + 1) * sprite.width as usize];
+        let dst_row = &mut opaque_grid[(sy + width as usize) * wu + width as usize..(sy + width as usize) * wu + width as usize + sprite.width as usize];
+        for (o, px) in dst_row.iter_mut().zip(src_row) {
+            *o = px[3] != 0;
+        }
+    }
     // Outside: reachable from the border without crossing the art.
-    let mut outside = vec![false; (w * h) as usize];
-    let mut stack: Vec<(i32, i32)> = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)])).collect();
+    let mut outside = vec![false; wu * hu];
+    let mut stack: Vec<(i32, i32)> = Vec::with_capacity(2 * (wu + hu));
+    for x in 0..w {
+        stack.push((x, 0));
+        stack.push((x, h - 1));
+    }
+    for y in 0..h {
+        stack.push((0, y));
+        stack.push((w - 1, y));
+    }
     while let Some((x, y)) = stack.pop() {
-        if x < 0 || y < 0 || x >= w || y >= h || outside[(y * w + x) as usize] || opaque(x, y) {
+        if x < 0 || y < 0 || x >= w || y >= h {
             continue;
         }
-        outside[(y * w + x) as usize] = true;
-        stack.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
-    }
-    let near_art = |x: i32, y: i32| (-t..=t).any(|dy| (-t..=t).any(|dx| dx * dx + dy * dy <= t * t + t && opaque(x + dx, y + dy)));
-    RgbaImage::from_fn(w as u32, h as u32, |x, y| {
-        let (x, y) = (x as i32, y as i32);
-        if smooth && outside[(y*w+x) as usize] {
-            // Distance to the native ink's pixel squares. A one-pixel
-            // coverage ramp softens the dilated contour without blurring
-            // the team ring or filling its transparent centre.
-            let mut nearest = f32::MAX;
-            for dy in -t..=t { for dx in -t..=t {
-                if opaque(x+dx, y+dy) {
-                    let d = (dx.abs() as f32-0.5).max(0.0).powi(2)
-                        + (dy.abs() as f32-0.5).max(0.0).powi(2);
-                    nearest = nearest.min(d);
-                }
-            }}
-            let coverage = (t as f32+0.5-nearest.sqrt()).clamp(0.0,1.0);
-            return color.map(|c| (c as f32*coverage).round() as u8);
+        let idx = y as usize * wu + x as usize;
+        if outside[idx] || opaque_grid[idx] {
+            continue;
         }
-        if outside[(y * w + x) as usize] && near_art(x, y) { color } else { [0; 4] }
-    })
+        outside[idx] = true;
+        stack.push((x + 1, y));
+        stack.push((x - 1, y));
+        stack.push((x, y + 1));
+        stack.push((x, y - 1));
+    }
+
+    // Stage 1: 1D horizontal squared distance per row in O(w * h).
+    let mut row_d2 = vec![0.0f32; wu * hu];
+    for y in 0..hu {
+        edt_1d_row(&opaque_grid[y * wu..(y + 1) * wu], wu, smooth, &mut row_d2[y * wu..(y + 1) * wu]);
+    }
+
+    // Stage 2: 1D vertical pass.
+    const INF: f32 = 1e19;
+    let mut out = RgbaImage::new(w as u32, h as u32);
+    if smooth {
+        let mut dy_cost = Vec::with_capacity(width as usize + 1);
+        dy_cost.push(0.0f32);
+        for d in 1..=width {
+            let v = d as f32 - 0.5;
+            dy_cost.push(v * v);
+        }
+        let thresh = t as f32 + 0.5;
+        let max_dx2 = if width == 0 { 0.0 } else { let v = t as f32 - 0.5; v * v };
+        for y in 0..hu {
+            let y_lo = y.saturating_sub(width as usize);
+            let y_hi = (y + width as usize).min(hu - 1);
+            let out_row = &mut out.pixels[y * wu..(y + 1) * wu];
+            let outside_row = &outside[y * wu..(y + 1) * wu];
+            for x in 0..wu {
+                if !outside_row[x] {
+                    continue;
+                }
+                let mut nearest = f32::MAX;
+                for qy in y_lo..=y_hi {
+                    let dx2 = row_d2[qy * wu + x];
+                    if dx2 <= max_dx2 {
+                        let d = dx2 + dy_cost[y.abs_diff(qy)];
+                        if d < nearest {
+                            nearest = d;
+                        }
+                    }
+                }
+                let coverage = (thresh - nearest.sqrt()).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    out_row[x] = color.map(|c| (c as f32 * coverage).round() as u8);
+                }
+            }
+        }
+    } else {
+        // Exact Felzenszwalb-Huttenlocher 1D parabolic lower envelope along each column: O(w * h) independent of `width`.
+        let limit = (t * t + t) as f32;
+        let mut v = vec![0usize; hu];
+        let mut z = vec![0.0f32; hu + 1];
+        let mut col_f = vec![0.0f32; hu];
+        for x in 0..wu {
+            let mut has_any = false;
+            for y in 0..hu {
+                let d = row_d2[y * wu + x];
+                col_f[y] = d;
+                if d < INF {
+                    has_any = true;
+                }
+            }
+            if !has_any {
+                continue;
+            }
+            let mut k = 0usize;
+            v[0] = 0;
+            z[0] = f32::NEG_INFINITY;
+            z[1] = f32::INFINITY;
+            for q in 1..hu {
+                let fq = col_f[q];
+                if fq >= INF {
+                    continue;
+                }
+                loop {
+                    let vk = v[k];
+                    let fvk = col_f[vk];
+                    if fvk >= INF {
+                        if k == 0 {
+                            v[0] = q;
+                            z[0] = f32::NEG_INFINITY;
+                            z[1] = f32::INFINITY;
+                            break;
+                        }
+                        k -= 1;
+                        continue;
+                    }
+                    let s = ((fq + (q * q) as f32) - (fvk + (vk * vk) as f32)) / (2.0 * (q as f32 - vk as f32));
+                    if s <= z[k] {
+                        if k == 0 {
+                            v[0] = q;
+                            z[0] = f32::NEG_INFINITY;
+                            z[1] = f32::INFINITY;
+                            break;
+                        }
+                        k -= 1;
+                    } else {
+                        k += 1;
+                        v[k] = q;
+                        z[k] = s;
+                        z[k + 1] = f32::INFINITY;
+                        break;
+                    }
+                }
+            }
+            let mut cur = 0usize;
+            for y in 0..hu {
+                while z[cur + 1] < y as f32 {
+                    cur += 1;
+                }
+                if !outside[y * wu + x] {
+                    continue;
+                }
+                let q = v[cur];
+                let dy = y as i32 - q as i32;
+                let d2 = col_f[q] + (dy * dy) as f32;
+                if d2 <= limit {
+                    out.pixels[y * wu + x] = color;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `source = "hourglass:WxH:N"`: the busy badge's hourglass (the viewer's
@@ -1490,13 +1696,161 @@ impl Description {
             }
         }
         desc.palettes = palettes;
+        for (name, fs) in std::mem::take(&mut desc.font_sheets) {
+            let group = fs.group.unwrap_or_else(|| name.clone());
+            for [idx, x, y, w, h, ax, ay] in fs.glyphs {
+                if idx < 0 || x < 0 || y < 0 || w <= 0 || h <= 0 {
+                    return Err(DescError::Sheet { sheet: name.clone(), message: format!("invalid font_sheet glyph entry [{idx}, {x}, {y}, {w}, {h}, {ax}, {ay}]") });
+                }
+                let sheet_key = format!("{name}@{idx}");
+                desc.sheets.insert(
+                    sheet_key,
+                    SheetDesc {
+                        image: fs.image.clone(),
+                        sprite: None,
+                        frame: 0,
+                        cell: [w as u32, h as u32],
+                        grid: Some([1, 1]),
+                        origin: [x as u32, y as u32],
+                        scaled_origin: None,
+                        spacing: [0, 0],
+                        anchor: [ax, ay],
+                        anchor_marks: None,
+                        only: None,
+                        group: Some(group.clone()),
+                        first_index: idx as u32,
+                        index_stride: 1,
+                        sample_from: SampleFrom::Cell,
+                        scaling: fs.scaling,
+                        sampling: fs.sampling,
+                        alpha_keep: None,
+                        alpha_clear: None,
+                        outline: None,
+                        resize: None,
+                        resize_step: None,
+                        resize_offset: [0, 0],
+                        variants: None,
+                        all_frames: false,
+                    },
+                );
+            }
+        }
         Ok(())
     }
 
-    /// The frames of image `name`; with `blank`, as the load that finds
-    /// boxes makes them (`blank_loader`, then the image's own `blank`).
-    fn load_frames(&self, loader: &dyn ImageLoader, name: &str, img: &ImageDesc, blank: bool) -> Result<Vec<RgbaImage>, DescError> {
-        let options = self.image_options(img, blank);
+    /// Size-only validator for all 11 procedural [`GENERATED`] image prefixes
+    /// so layout-only (`pixels = false`) compiles skip pixel rasterization.
+    fn generated_size(source: &str) -> Option<Result<(u32, u32), String>> {
+        if let Some(spec) = source.strip_prefix("solid:") {
+            let err = || format!("solid image {spec:?}: expected R,G,B,A:WxH");
+            return Some((|| {
+                let (rgba, size) = spec.split_once(':').ok_or_else(err)?;
+                let c: Vec<u8> = rgba.split(',').map(|v| v.trim().parse().map_err(|_| err())).collect::<Result<_, _>>()?;
+                let _ = <[u8; 4]>::try_from(c).map_err(|_| err())?;
+                let (w, h) = size.split_once('x').ok_or_else(err)?;
+                Ok((w.parse().map_err(|_| err())?, h.parse().map_err(|_| err())?))
+            })());
+        }
+        if let Some(spec) = source.strip_prefix("line:") {
+            return Some((|| {
+                let (_, (dx, dy), w) = line_spec(spec)?;
+                let pixels = line_pixels(dx, dy, w);
+                let (ox, oy) = line_origin(dx, dy, w);
+                let width = pixels.iter().map(|p| p.0 - ox + 1).max().unwrap_or(0) as u32;
+                let height = pixels.iter().map(|p| p.1 - oy + 1).max().unwrap_or(0) as u32;
+                Ok((width, height))
+            })());
+        }
+        for (prefix, kind) in [("arrow:", "arrow"), ("marker_shadow:", "marker_shadow"), ("crosshair:", "crosshair"), ("pointer:", "pointer")] {
+            if let Some(spec) = source.strip_prefix(prefix) {
+                return Some(shape_spec(spec, kind).map(|(_, sz)| sz));
+            }
+        }
+        if let Some(spec) = source.strip_prefix("gilded_arrow:") {
+            return Some((|| {
+                let (spec, shift) = match spec.split_once('@') {
+                    Some((spec, phase)) => (spec, Some(phase.parse::<i32>().map_err(|_| "gilded_arrow: expected a quarter-pixel phase".to_owned())?)),
+                    None => (spec, None),
+                };
+                let (_, (w, h)) = shape_spec(spec, "gilded_arrow")?;
+                if shift.is_some() && h <= 8 {
+                    return Err("gilded_arrow: phase art needs an eight-pixel margin".into());
+                }
+                Ok((w, h))
+            })());
+        }
+        if let Some(spec) = source.strip_prefix("panes:") {
+            let err = || format!("panes image {spec:?}: expected R,G,B,A:WxH:SPLIT[:free] (SPLIT standard, vertical11, vertical21 or horizontal11; at least 8x8)");
+            return Some((|| {
+                let mut parts = spec.splitn(3, ':');
+                let (Some(rgba), Some(size), Some(rest)) = (parts.next(), parts.next(), parts.next()) else { return Err(err()) };
+                let (_, (w, h)) = shape_spec(&format!("{rgba}:{size}"), "panes").map_err(|_| err())?;
+                let split = match rest.split_once(':') {
+                    Some((s, "free")) => s,
+                    Some(_) => return Err(err()),
+                    None => rest,
+                };
+                let _ = PanesSplit::parse(split).ok_or_else(err)?;
+                if w < 8 || h < 8 { return Err(err()); }
+                Ok((w, h))
+            })());
+        }
+        if let Some(spec) = source.strip_prefix("rects:") {
+            let err = |what: &str| format!("rects image: {what} (expected WxH;R,G,B,A:X,Y,W,H[*N,DX,DY];...)");
+            return Some((|| {
+                let mut items = spec.split(';').map(str::trim).filter(|s| !s.is_empty());
+                let size = items.next().ok_or_else(|| err("no size"))?;
+                let (w, h) = size.split_once('x').ok_or_else(|| err(size))?;
+                let (w, h): (u32, u32) = (w.parse().map_err(|_| err(size))?, h.parse().map_err(|_| err(size))?);
+                let numbers = |s: &str, n: usize| -> Result<(), String> {
+                    let v: Vec<i32> = s.split(',').map(|v| v.trim().parse().map_err(|_| err(s))).collect::<Result<_, _>>()?;
+                    if v.len() == n { Ok(()) } else { Err(err(s)) }
+                };
+                for item in items {
+                    let (color, rest) = item.split_once(':').ok_or_else(|| err(item))?;
+                    numbers(color, 4)?;
+                    let rect = match rest.split_once('*') {
+                        Some((rect, repeat)) => { numbers(repeat, 3)?; rect }
+                        None => rest,
+                    };
+                    numbers(rect, 4)?;
+                }
+                Ok((w, h))
+            })());
+        }
+        if let Some(spec) = source.strip_prefix("glyphs:") {
+            let err = || format!("glyphs image {spec:?}: expected R,G,B,A:R,G,B,A:N (N 1..=8)");
+            return Some((|| {
+                let parts: Vec<&str> = spec.split(':').collect();
+                let [fg, bg, n] = parts[..] else { return Err(err()) };
+                let color = |s: &str| -> Result<(), String> {
+                    let c: Vec<u8> = s.split(',').map(|v| v.trim().parse().map_err(|_| err())).collect::<Result<_, _>>()?;
+                    let _ = <[u8; 4]>::try_from(c).map_err(|_| err())?;
+                    Ok(())
+                };
+                color(fg)?;
+                color(bg)?;
+                let n: u32 = n.trim().parse().ok().filter(|n| (1..=8).contains(n)).ok_or_else(err)?;
+                let (cw, ch) = glyph_cell(n);
+                Ok((cw * GLYPH_ROWS.len() as u32, ch))
+            })());
+        }
+        if let Some(spec) = source.strip_prefix("hourglass:") {
+            let err = || format!("hourglass image {spec:?}: expected WxH:N (at least 5x7, 2 frames)");
+            return Some((|| {
+                let (size, n) = spec.split_once(':').ok_or_else(err)?;
+                let (w, h) = size.split_once('x').ok_or_else(err)?;
+                let (w, h, n): (u32, u32, u32) = (w.parse().map_err(|_| err())?, h.parse().map_err(|_| err())?, n.parse().map_err(|_| err())?);
+                if w < 5 || h < 7 || n < 2 || w * n > 4096 { return Err(err()); }
+                Ok((w * n, h))
+            })());
+        }
+        None
+    }
+
+    /// Generates a procedural image from its source string if it matches a
+    /// built-in prefix.
+    fn generate_image(source: &str) -> Option<Result<RgbaImage, String>> {
         let generators: [(&str, fn(&str) -> Result<RgbaImage, String>); 11] = [
             ("solid:", solid),
             ("line:", line),
@@ -1510,9 +1864,15 @@ impl Description {
             ("glyphs:", glyphs),
             ("hourglass:", hourglass),
         ];
-        let generated = generators.iter().find_map(|(prefix, make)| img.source.strip_prefix(prefix).map(make));
+        generators.iter().find_map(|(prefix, make)| source.strip_prefix(prefix).map(make))
+    }
+
+    /// The frames of image `name`; with `blank`, as the load that finds
+    /// boxes makes them (`blank_loader`, then the image's own `blank`).
+    fn load_frames(&self, loader: &dyn ImageLoader, name: &str, img: &ImageDesc, blank: bool) -> Result<Vec<RgbaImage>, DescError> {
+        let options = self.image_options(img, blank);
         let image_error = |message: String| DescError::Image { name: name.to_owned(), message };
-        Ok(match generated {
+        Ok(match Self::generate_image(&img.source) {
             Some(image) => vec![image.map_err(image_error)?],
             None => loader.load(&img.source, &options).map_err(image_error)?,
         })
@@ -1521,9 +1881,8 @@ impl Description {
     /// The sizes of image `name`'s frames, without its pixels where the
     /// loader can tell them so (see [`ImageLoader::sizes`]).
     fn frame_sizes(&self, loader: &dyn ImageLoader, name: &str, img: &ImageDesc) -> Result<Vec<(u32, u32)>, DescError> {
-        let generated = GENERATED.iter().any(|p| img.source.starts_with(p));
-        if generated {
-            return Ok(self.load_frames(loader, name, img, false)?.iter().map(|f| (f.width, f.height)).collect());
+        if let Some(res) = Self::generated_size(&img.source) {
+            return Ok(vec![res.map_err(|message| DescError::Image { name: name.to_owned(), message })?]);
         }
         let mut options = self.loader.clone();
         options.extend(img.options.clone());
@@ -1575,6 +1934,52 @@ impl Description {
         format!("{shape:?}|{:?}|{identity}|{globals}", self.images.get(&sheet.image))
     }
 
+    /// Direct allocation-free hash of a sheet's defining fields + image options +
+    /// loader identity + globals hash, used for `seen_key` without formatting
+    /// debug strings.
+    fn sheet_seen_hash(&self, sheet_name: &str, sheet: &SheetDesc, globals_hash: u64, identity: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        globals_hash.hash(&mut h);
+        identity.hash(&mut h);
+        if let Some(img) = self.images.get(&sheet.image) {
+            img.source.hash(&mut h);
+            hash_toml_table(&img.options, &mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        sheet.sprite.hash(&mut h);
+        sheet.frame.hash(&mut h);
+        sheet.cell.hash(&mut h);
+        sheet.grid.hash(&mut h);
+        sheet.origin.hash(&mut h);
+        sheet.scaled_origin.hash(&mut h);
+        sheet.spacing.hash(&mut h);
+        sheet.anchor.hash(&mut h);
+        sheet.anchor_marks.hash(&mut h);
+        sheet.only.hash(&mut h);
+        sheet.group.hash(&mut h);
+        if sheet.group.is_none() {
+            sheet_name.hash(&mut h);
+        }
+        sheet.first_index.hash(&mut h);
+        sheet.index_stride.hash(&mut h);
+        sheet.sample_from.hash(&mut h);
+        sheet.scaling.hash(&mut h);
+        (sheet.sampling.flag()).hash(&mut h);
+        sheet.alpha_keep.hash(&mut h);
+        sheet.alpha_clear.hash(&mut h);
+        if let Some(o) = &sheet.outline {
+            (1u8, o.width, o.color, o.smooth).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        sheet.resize.hash(&mut h);
+        sheet.resize_step.hash(&mut h);
+        sheet.resize_offset.hash(&mut h);
+        sheet.all_frames.hash(&mut h);
+        h.finish()
+    }
+
     /// The sprites of sheet `name` (`pixels`: with their pixels, else their
     /// sizes only), from the frames of its image (`frames` loads an image's
     /// frames, `blank` them as the load that finds boxes makes them, `sizes`
@@ -1586,7 +1991,7 @@ impl Description {
         sheet: &SheetDesc,
         pixels: bool,
         frames: &mut dyn FnMut(&str, bool) -> Result<Frames, DescError>,
-        sizes: &mut dyn FnMut(&str) -> Result<std::rc::Rc<Vec<(u32, u32)>>, DescError>,
+        sizes: &mut dyn FnMut(&str) -> Result<std::sync::Arc<Vec<(u32, u32)>>, DescError>,
         shared: &mut SharedTexels,
         source_id: &str,
     ) -> Result<Sliced, DescError> {
@@ -1619,7 +2024,7 @@ impl Description {
         frame: usize,
         (all, pixels): (Option<&Frames>, bool),
         all_blank: Option<&Frames>,
-        sizes: &mut dyn FnMut(&str) -> Result<std::rc::Rc<Vec<(u32, u32)>>, DescError>,
+        sizes: &mut dyn FnMut(&str) -> Result<std::sync::Arc<Vec<(u32, u32)>>, DescError>,
         shared: &mut SharedTexels,
         source: &str,
     ) -> Result<Sliced, DescError> {
@@ -1714,10 +2119,7 @@ impl Description {
                 Some(Frames::Rgba(blank)) => opaque_box(&shape(blank[frame].crop(x, y, cw, ch))).unwrap_or_default(),
                 Some(f @ Frames::Indexed { .. }) if in_colours => opaque_box(&shape(RgbaImage::from_fn(cw, ch, |i, j| f.pixel(frame, x + i, y + j)))).unwrap_or_default(),
                 Some(Frames::Indexed { frames, rows }) => {
-                    let f = &frames[frame];
-                    let row = &rows[frame];
-                    let cell = RgbaImage::from_fn(cw, ch, |i, j| [0, 0, 0, (row[f.pixels.get(x + i, y + j) as usize] >> 24) as u8]);
-                    opaque_box(&cell).unwrap_or_default()
+                    opaque_box_indexed(&frames[frame].pixels, &rows[frame], x, y, cw, ch).unwrap_or_default()
                 }
                 None => [0, 0, gw, gh],
             };
@@ -1776,10 +2178,44 @@ impl Description {
                         None => rows.push(std::sync::Arc::new(row)),
                     }
                 }
-                return Ok(Frames::Indexed { frames: std::rc::Rc::new(frames), rows });
+                return Ok(Frames::Indexed { frames: std::sync::Arc::new(frames), rows });
             }
         }
-        Ok(Frames::Rgba(std::rc::Rc::new(self.load_frames(loader, name, img, blank)?)))
+        Ok(Frames::Rgba(std::sync::Arc::new(self.load_frames(loader, name, img, blank)?)))
+    }
+
+    /// Reuses already-decoded indexed pixel buffers when computing `blank`
+    /// frames if the loader supplies [`ImageLoader::indexed_palettes`].
+    fn load_blank_reusing(
+        &self,
+        loader: &dyn ImageLoader,
+        name: &str,
+        img: &ImageDesc,
+        normal: Option<&Frames>,
+    ) -> Result<Frames, DescError> {
+        if let Some(Frames::Indexed { frames, .. }) = normal {
+            let generated = GENERATED.iter().any(|p| img.source.starts_with(p));
+            let wanted = img.options.get("indexed").and_then(toml::Value::as_bool).unwrap_or(true);
+            if !generated && wanted {
+                let options = self.image_options(img, true);
+                let image_error = |message: String| DescError::Image { name: name.to_owned(), message };
+                if let Some(palettes) = loader.indexed_palettes(&img.source, &options).map_err(image_error)? {
+                    if palettes.len() == frames.len() {
+                        let mut rows: Vec<std::sync::Arc<Vec<u32>>> = Vec::with_capacity(palettes.len());
+                        for pal in &palettes {
+                            let mut row: Vec<u32> = pal.iter().map(|&c| tile_render::atlas::palette_entry(c)).collect();
+                            row.resize(tile_render_shared::PALETTE_SIZE as usize, 0);
+                            match rows.last().filter(|r| ***r == row) {
+                                Some(r) => rows.push(r.clone()),
+                                None => rows.push(std::sync::Arc::new(row)),
+                            }
+                        }
+                        return Ok(Frames::Indexed { frames: frames.clone(), rows });
+                    }
+                }
+            }
+        }
+        self.load_any(loader, name, img, true)
     }
 
     /// The loader options of `img` (`blank`: for the load that finds boxes).
@@ -1799,7 +2235,168 @@ impl Description {
     }
 
     fn compile_with(&self, loader: &dyn ImageLoader, max_page: u32, pixels: bool, cache: Option<&mut SheetCache>) -> Result<Compiled, DescError> {
-        self.compile_full(loader, page_size(self.largest_sprite(), max_page), pixels, cache, None)
+        self.compile_full(loader, page_size(self.largest_sprite(), max_page), pixels, cache, None, HashMap::new())
+    }
+
+    /// Parallel counterpart of [`Description::compile`] when `loader` is `Sync`:
+    /// Stage 1 decodes unique images, blank palettes, procedural art, and fonts
+    /// across worker threads (lock-free via `std::thread::scope`), and Stage 2
+    /// performs deterministic shelf packing identical to sequential `compile`.
+    pub fn compile_parallel<L: ImageLoader + Sync>(&self, loader: &L, max_page: u32) -> Result<Compiled, DescError> {
+        let preloaded = self.preload_images_parallel(loader, true)?;
+        self.compile_full(loader, page_size(self.largest_sprite(), max_page), true, None, None, preloaded)
+    }
+
+    /// Parallel counterpart of [`Description::compile_growing`] when `loader` is
+    /// `Sync`: decodes unique images in parallel, then packs deterministically.
+    pub fn compile_growing_parallel<L: ImageLoader + Sync>(&self, loader: &L, max_page: u32, pixels: bool) -> Result<(Compiled, Growing), DescError> {
+        let page_size = page_size(self.largest_sprite(), max_page);
+        let preloaded = self.preload_images_parallel(loader, pixels)?;
+        let mut growing = Growing {
+            pixels,
+            page_size,
+            shelves: (Shelves::new(page_size), Shelves::new(page_size)),
+            texels: HashMap::new(),
+            rows: HashMap::new(),
+            grid: self.grid.clone(),
+            loader: self.loader.clone(),
+            blank_loader: self.blank_loader.clone(),
+            patterns: self.layers.iter().map(|l| l.sets.iter().filter(|p| p.ends_with('*')).cloned().collect()).collect(),
+            seen: HashSet::new(),
+            sheet_len: HashMap::new(),
+            font_sources: Vec::new(),
+        };
+        let mut compiled = self.compile_full(loader, page_size, pixels, None, Some(&mut growing), preloaded)?;
+        for (layer, patterns) in compiled.layers.iter_mut().zip(&growing.patterns) {
+            if layer.palette_bits > 0 && !patterns.is_empty() {
+                layer.index_bits = GROWING_INDEX_BITS;
+                layer.palette_bits = layer.palette_bits.max(GROWING_PALETTE_BITS);
+            }
+        }
+        Ok((compiled, growing))
+    }
+
+    /// Preloads needed images in parallel when `loader: Sync`.
+    fn preload_images_parallel<L: ImageLoader + Sync>(&self, loader: &L, pixels: bool) -> Result<HashMap<(String, bool), Frames>, DescError> {
+        let mut needed: Vec<(String, bool)> = Vec::new();
+        let mut seen_img: HashSet<(String, bool)> = HashSet::new();
+        for sheet in self.sheets.values() {
+            if sheet.sprite.is_some() || sheet.image.is_empty() {
+                continue;
+            }
+            if pixels || sheet.anchor_marks.is_some() {
+                if seen_img.insert((sheet.image.clone(), false)) {
+                    needed.push((sheet.image.clone(), false));
+                }
+            }
+            if pixels && sheet.sample_from == SampleFrom::Box {
+                if seen_img.insert((sheet.image.clone(), true)) {
+                    needed.push((sheet.image.clone(), true));
+                }
+            }
+        }
+        // Only preload images that exist in `self.images`; missing names still
+        // produce the exact DescError::Unknown during Stage 2.
+        let normal_names: Vec<String> = needed.iter().filter(|(n, b)| !b && self.images.contains_key(n)).map(|(n, _)| n.clone()).collect();
+        let blank_names: Vec<String> = needed.iter().filter(|(n, b)| *b && self.images.contains_key(n)).map(|(n, _)| n.clone()).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).max(1);
+        let mut map: HashMap<(String, bool), Frames> = HashMap::with_capacity(normal_names.len() + blank_names.len());
+        if normal_names.len() >= 2 && threads > 1 {
+            let mut results: Vec<Option<Result<Frames, DescError>>> = (0..normal_names.len()).map(|_| None).collect();
+            let chunk = normal_names.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (in_chunk, out_chunk) in normal_names.chunks(chunk).zip(results.chunks_mut(chunk)) {
+                    scope.spawn(move || {
+                        for (name, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                            let img = &self.images[name];
+                            *slot = Some(self.load_any(loader, name, img, false));
+                        }
+                    });
+                }
+            });
+            for (name, res) in normal_names.into_iter().zip(results) {
+                if let Some(Ok(f)) = res {
+                    map.insert((name, false), f);
+                } else if let Some(Err(e)) = res {
+                    if e.to_string().contains(CANCELLED) {
+                        return Err(e);
+                    }
+                    // Defer non-cancellation errors to Stage 2 so the fallback
+                    // clear-sprite path handles them identically to sequential.
+                }
+            }
+        }
+        if !blank_names.is_empty() && threads > 1 {
+            let mut results: Vec<Option<Result<Frames, DescError>>> = (0..blank_names.len()).map(|_| None).collect();
+            let chunk = blank_names.len().div_ceil(threads);
+            let map_ref = &map;
+            std::thread::scope(|scope| {
+                for (in_chunk, out_chunk) in blank_names.chunks(chunk).zip(results.chunks_mut(chunk)) {
+                    scope.spawn(move || {
+                        for (name, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                            let img = &self.images[name];
+                            let normal = map_ref.get(&(name.clone(), false));
+                            *slot = Some(self.load_blank_reusing(loader, name, img, normal));
+                        }
+                    });
+                }
+            });
+            for (name, res) in blank_names.into_iter().zip(results) {
+                if let Some(Ok(f)) = res {
+                    map.insert((name, true), f);
+                } else if let Some(Err(e)) = res {
+                    if e.to_string().contains(CANCELLED) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Pre-generates procedural (`GENERATED`) images in parallel (no `ImageLoader`
+    /// needed, so this runs automatically even for non-`Sync` loaders).
+    fn preload_generated_parallel(&self, pixels: bool, loaded: &mut HashMap<(String, bool), Frames>) {
+        if !pixels {
+            return;
+        }
+        let mut todo: Vec<String> = Vec::new();
+        let mut seen_gen: HashSet<String> = HashSet::new();
+        for sheet in self.sheets.values() {
+            if sheet.sprite.is_some() || sheet.image.is_empty() {
+                continue;
+            }
+            if loaded.contains_key(&(sheet.image.clone(), false)) {
+                continue;
+            }
+            if let Some(img) = self.images.get(&sheet.image) {
+                if GENERATED.iter().any(|p| img.source.starts_with(p)) && seen_gen.insert(sheet.image.clone()) {
+                    todo.push(sheet.image.clone());
+                }
+            }
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).max(1);
+        if todo.len() < 4 || threads <= 1 {
+            return;
+        }
+        let mut results: Vec<Option<RgbaImage>> = (0..todo.len()).map(|_| None).collect();
+        let chunk = todo.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (in_chunk, out_chunk) in todo.chunks(chunk).zip(results.chunks_mut(chunk)) {
+                scope.spawn(move || {
+                    for (name, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                        if let Some(Ok(img)) = Self::generate_image(&self.images[name].source) {
+                            *slot = Some(img);
+                        }
+                    }
+                });
+            }
+        });
+        for (name, img) in todo.into_iter().zip(results) {
+            if let Some(img) = img {
+                loaded.insert((name, false), Frames::Rgba(std::sync::Arc::new(vec![img])));
+            }
+        }
     }
 
     /// A whole compile ([`Description::compile_with`]); with `growing`, the
@@ -1812,12 +2409,13 @@ impl Description {
         pixels: bool,
         cache: Option<&mut SheetCache>,
         growing: Option<&mut Growing>,
+        preloaded: HashMap<(String, bool), Frames>,
     ) -> Result<Compiled, DescError> {
         let mut placer = Placer::new(page_size, pixels);
         let mut sprites: BTreeMap<String, SpriteId> = BTreeMap::new();
         let mut sheet_len: HashMap<String, u32> = HashMap::new();
         let mut seen = growing.as_ref().map(|_| HashSet::new());
-        self.add_sheets(loader, &mut placer, None, &mut sprites, &mut sheet_len, cache, seen.as_mut())?;
+        self.add_sheets(loader, &mut placer, None, &mut sprites, &mut sheet_len, None, cache, None, seen.as_mut(), preloaded)?;
         // The palette table: row 0, the sprites' own rows, the named ones.
         let (named, palette_rows) = self.palette_rows(loader)?;
         let Placer { target, own, texels, rows, unavailable, .. } = placer;
@@ -1835,12 +2433,14 @@ impl Description {
         atlas.palettes.extend_from_slice(&named[tile_render_shared::PALETTE_SIZE as usize..]);
         // What of each sprite draws nothing: left out of its drawn rectangle.
         atlas.trim_blank();
+        let (fonts, font_sources) = self.load_fonts_with_sources(loader, |_| false);
         if let Some(g) = growing {
             g.shelves = shelves;
             g.texels = texels;
             g.rows = rows;
             g.seen = seen.unwrap_or_default();
             g.sheet_len = sheet_len.clone();
+            g.font_sources = font_sources;
         }
 
         // Sets: explicit ones, plus an implicit single-frame set per sprite.
@@ -1861,8 +2461,6 @@ impl Description {
             set_ids.insert(name.clone(), id);
             set_blend.insert(id, blend);
         }
-
-        let fonts = self.load_fonts(loader, |_| false);
 
         // Layers and their value tables.
         let mut layers = Vec::new();
@@ -1942,14 +2540,25 @@ impl Description {
         Ok(compiled)
     }
 
-    /// The font faces that load (logged if not), but those `known` says
-    /// are there already.
-    fn load_fonts(&self, loader: &dyn ImageLoader, known: impl Fn(&str) -> bool) -> Vec<(String, std::sync::Arc<tile_render::gpu_text::Face>)> {
+    /// The font faces that load (logged if not), along with their `(source, index)`
+    /// origins (`None` for the embedded fallback face), skipping `known` names.
+    fn load_fonts_with_sources(
+        &self,
+        loader: &dyn ImageLoader,
+        known: impl Fn(&str) -> bool,
+    ) -> (
+        Vec<(String, std::sync::Arc<tile_render::gpu_text::Face>)>,
+        Vec<(String, Option<(String, u32)>)>,
+    ) {
         let mut fonts = Vec::new();
+        let mut sources = Vec::new();
         for (name, font) in self.fonts.iter().filter(|(n, _)| !known(n)) {
             let face = loader.font(&font.source).and_then(|data| tile_render::gpu_text::Face::parse(&data, font.index).map_err(|e| e.to_string()));
             match face {
-                Ok(face) => fonts.push((name.clone(), std::sync::Arc::new(face))),
+                Ok(face) => {
+                    fonts.push((name.clone(), std::sync::Arc::new(face)));
+                    sources.push((name.clone(), Some((font.source.clone(), font.index))));
+                }
                 Err(e) => {
                     log::warn!("font {name:?} ({}): {e}", font.source);
                     render_errors::report(render_errors::Kind::MissingFont, &format!("font {name}"), format_args!("{}: {e}", font.source));
@@ -1958,8 +2567,9 @@ impl Description {
         }
         if !known(FALLBACK_FONT) {
             fonts.push((FALLBACK_FONT.into(), std::sync::Arc::new(fallback_font::face())));
+            sources.push((FALLBACK_FONT.into(), None));
         }
-        fonts
+        (fonts, sources)
     }
 
     /// Slices the sheets and places their sprites with `placer`, naming
@@ -1973,33 +2583,41 @@ impl Description {
     fn add_sheets(
         &self,
         loader: &dyn ImageLoader,
-        placer: &mut Placer,
+        placer: &mut Placer<'_>,
         known: Option<&Compiled>,
         sprites: &mut BTreeMap<String, SpriteId>,
         sheet_len: &mut HashMap<String, u32>,
+        base_sheet_len: Option<&HashMap<String, u32>>,
         mut cache: Option<&mut SheetCache>,
+        base_seen: Option<&HashSet<u64>>,
         mut seen: Option<&mut HashSet<u64>>,
+        mut loaded: HashMap<(String, bool), Frames>,
     ) -> Result<(), DescError> {
-        use std::rc::Rc;
+        use std::sync::Arc;
         let pixels = placer.pixels;
+        self.preload_generated_parallel(pixels, &mut loaded);
         // Images are loaded when a sheet needs them, once per compile.
-        let mut loaded: HashMap<(String, bool), Frames> = HashMap::new();
         let mut frames = |name: &str, blank: bool| -> Result<Frames, DescError> {
             if let Some(f) = loaded.get(&(name.to_owned(), blank)) {
                 return Ok(f.clone());
             }
             let img = self.images.get(name).ok_or(DescError::Unknown { kind: "image", name: name.to_owned() })?;
-            let f = self.load_any(loader, name, img, blank)?;
+            let f = if blank {
+                let normal = loaded.get(&(name.to_owned(), false)).cloned();
+                self.load_blank_reusing(loader, name, img, normal.as_ref())?
+            } else {
+                self.load_any(loader, name, img, false)?
+            };
             loaded.insert((name.to_owned(), blank), f.clone());
             Ok(f)
         };
-        let mut measured: HashMap<String, Rc<Vec<(u32, u32)>>> = HashMap::new();
-        let mut sizes = |name: &str| -> Result<Rc<Vec<(u32, u32)>>, DescError> {
+        let mut measured: HashMap<String, Arc<Vec<(u32, u32)>>> = HashMap::new();
+        let mut sizes = |name: &str| -> Result<Arc<Vec<(u32, u32)>>, DescError> {
             if let Some(s) = measured.get(name) {
                 return Ok(s.clone());
             }
             let img = self.images.get(name).ok_or(DescError::Unknown { kind: "image", name: name.to_owned() })?;
-            let s = Rc::new(self.frame_sizes(loader, name, img)?);
+            let s = Arc::new(self.frame_sizes(loader, name, img)?);
             measured.insert(name.to_owned(), s.clone());
             Ok(s)
         };
@@ -2019,7 +2637,13 @@ impl Description {
                 })
                 .clone()
         };
-        let globals = format!("{:?}|{:?}", self.loader, self.blank_loader);
+        let globals_hash = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_toml_table(&self.loader, &mut h);
+            hash_toml_table(&self.blank_loader, &mut h);
+            h.finish()
+        };
+        let globals_str = cache.is_some().then(|| format!("{:?}|{:?}", self.loader, self.blank_loader));
         let mut kept: HashMap<String, std::sync::Arc<Sliced>> = HashMap::new();
         // The indices of the sheets kept from earlier compiles, for new sheets
         // of the same pixels to share.
@@ -2050,23 +2674,15 @@ impl Description {
                 None => format!("{sheet_name}/{index}"),
             };
             let group = sheet.group.clone().unwrap_or_else(|| sheet_name.clone());
-            let key = self.sheet_key(sheet, &globals, &identity(&sheet.image, true));
-            // (What makes the sheet and what its sprites are called.)
-            let seen_key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (&key, &sheet.sprite, &sheet.group, sheet.first_index, sheet.index_stride).hash(&mut h);
-                if sheet.group.is_none() {
-                    sheet_name.hash(&mut h);
-                }
-                h.finish()
-            };
-            if seen.as_deref().is_some_and(|s| s.contains(&seen_key)) {
+            let ident = identity(&sheet.image, true);
+            let seen_key = self.sheet_seen_hash(sheet_name, sheet, globals_hash, &ident);
+            if base_seen.is_some_and(|s| s.contains(&seen_key)) || seen.as_deref().is_some_and(|s| s.contains(&seen_key)) {
                 continue;
             }
             if let Some(s) = seen.as_deref_mut() {
                 s.insert(seen_key);
             }
+            let key = globals_str.as_deref().map(|g| self.sheet_key(sheet, g, &ident));
             let scaling = match sheet.scaling {
                 SheetScaling::Scale => tile_render_shared::SHRINK,
                 SheetScaling::ScaleKeepAnchor => tile_render_shared::SHRINK_KEEP_ANCHOR,
@@ -2106,7 +2722,8 @@ impl Description {
                         return Err(err(format!("sprite {name} defined twice")));
                     }
                 }
-                let len = sheet_len.entry(group).or_insert(0);
+                let prev = base_sheet_len.and_then(|b| b.get(&group)).copied().unwrap_or(0);
+                let len = sheet_len.entry(group).or_insert(prev);
                 *len = (*len).max(sheet.first_index + cols * rows * sheet.index_stride);
                 continue;
             }
@@ -2133,13 +2750,13 @@ impl Description {
                     Err(e) => Err(e),
                 }
             };
-            let sliced = match cache.as_deref_mut() {
-                Some(cache) => {
+            let sliced = match (cache.as_deref_mut(), key) {
+                (Some(cache), Some(key)) => {
                     let sliced = made(cache.sheets.as_ref().and_then(|c| c.get(&key)))?;
                     if !clear { kept.insert(key, sliced.clone()); }
                     sliced
                 }
-                None => made(None)?,
+                _ => made(None)?,
             };
             let remap = self.remap(&sheet.image);
             for (k, s) in sliced.sprites.iter().enumerate() {
@@ -2162,7 +2779,8 @@ impl Description {
                     return Err(DescError::Sheet { sheet: sheet_name.clone(), message: format!("sprite {name} defined twice") });
                 }
             }
-            let len = sheet_len.entry(group).or_insert(0);
+            let prev = base_sheet_len.and_then(|b| b.get(&group)).copied().unwrap_or(0);
+            let len = sheet_len.entry(group).or_insert(prev);
             *len = (*len).max(sheet.first_index + sliced.cells * sheet.index_stride);
         }
         // The cells drawn instead in views showing the world smaller, after
@@ -2287,6 +2905,9 @@ pub struct Growing {
     seen: HashSet<u64>,
     /// The sheets and groups (`"sheet/*"` patterns).
     sheet_len: HashMap<String, u32>,
+    /// Loaded font face origins `(name, Some((source, index)) | None for fallback)`
+    /// used to reload vector outlines from cache cleanly.
+    font_sources: Vec<(String, Option<(String, u32)>)>,
 }
 
 /// What appending an addition adds to a compiled description (see
@@ -2337,8 +2958,9 @@ impl Description {
             patterns: self.layers.iter().map(|l| l.sets.iter().filter(|p| p.ends_with('*')).cloned().collect()).collect(),
             seen: HashSet::new(),
             sheet_len: HashMap::new(),
+            font_sources: Vec::new(),
         };
-        let mut compiled = self.compile_full(loader, page_size, pixels, None, Some(&mut growing))?;
+        let mut compiled = self.compile_full(loader, page_size, pixels, None, Some(&mut growing), HashMap::new())?;
         // Values that pick a palette keep their meaning as the tables grow,
         // with room for palettes added later.
         for (layer, patterns) in compiled.layers.iter_mut().zip(&growing.patterns) {
@@ -2367,6 +2989,8 @@ struct Addition {
     #[serde(default)]
     sheets: BTreeMap<String, SheetDesc>,
     #[serde(default)]
+    font_sheets: BTreeMap<String, FontSheetDesc>,
+    #[serde(default)]
     sets: BTreeMap<String, SetDesc>,
     #[serde(default)]
     fonts: BTreeMap<String, FontDesc>,
@@ -2389,6 +3013,23 @@ impl Growing {
     /// description, as grown so far: apply each growth to it before the
     /// next). Nothing is added on error.
     pub fn grow(&mut self, compiled: &Compiled, addition: &str, loader: &dyn ImageLoader) -> Result<Growth, DescError> {
+        self.grow_impl(compiled, addition, loader, None::<&dyn Fn(&Description) -> Result<HashMap<(String, bool), Frames>, DescError>>)
+    }
+
+    /// Parallel counterpart of [`Growing::grow`] when `loader` is `Sync`.
+    pub fn grow_parallel<L: ImageLoader + Sync>(&mut self, compiled: &Compiled, addition: &str, loader: &L) -> Result<Growth, DescError> {
+        let pixels = self.pixels;
+        let pre = |desc: &Description| desc.preload_images_parallel(loader, pixels);
+        self.grow_impl(compiled, addition, loader, Some(&pre))
+    }
+
+    fn grow_impl(
+        &mut self,
+        compiled: &Compiled,
+        addition: &str,
+        loader: &dyn ImageLoader,
+        preload: Option<&dyn Fn(&Description) -> Result<HashMap<(String, bool), Frames>, DescError>>,
+    ) -> Result<Growth, DescError> {
         let a: Addition = toml::from_str(addition)?;
         // As a description of its own, with the grid and loader options of
         // the one it is appended to (variants expanded the same way).
@@ -2398,6 +3039,7 @@ impl Growing {
             blank_loader: self.blank_loader.clone(),
             images: a.images,
             sheets: a.sheets,
+            font_sheets: a.font_sheets,
             sets: a.sets,
             layers: Vec::new(),
             fonts: a.fonts,
@@ -2405,13 +3047,28 @@ impl Growing {
             largest: 0,
         };
         desc.expand_variants()?;
+        let preloaded = match preload {
+            Some(f) => f(&desc)?,
+            None => HashMap::new(),
+        };
         let first = compiled.atlas.sprites.len() as u32;
         let rows = (compiled.atlas.palettes.len() / tile_render_shared::PALETTE_SIZE as usize).max(1) as u32;
         let mut placer = Placer::growing(self, first, rows);
         let mut sprites: BTreeMap<String, SpriteId> = BTreeMap::new();
-        let mut sheet_len = self.sheet_len.clone();
-        let mut seen = self.seen.clone();
-        desc.add_sheets(loader, &mut placer, Some(compiled), &mut sprites, &mut sheet_len, None, Some(&mut seen))?;
+        let mut delta_sheet_len: HashMap<String, u32> = HashMap::new();
+        let mut delta_seen: HashSet<u64> = HashSet::new();
+        desc.add_sheets(
+            loader,
+            &mut placer,
+            Some(compiled),
+            &mut sprites,
+            &mut delta_sheet_len,
+            Some(&self.sheet_len),
+            None,
+            Some(&self.seen),
+            Some(&mut delta_seen),
+            preloaded,
+        )?;
         let mut sprite_names = vec![String::new(); placer.placed().len()];
         for (name, id) in &sprites {
             sprite_names[(id.0 - first) as usize] = name.clone();
@@ -2445,7 +3102,7 @@ impl Growing {
             let Some(layer) = compiled.layers.get(i) else { continue };
             let mut names: Vec<String> = Vec::new();
             for p in patterns {
-                for n in matching(p, new_sets.iter(), &sheet_len) {
+                for n in matching_pair(p, new_sets.iter(), &self.sheet_len, &delta_sheet_len) {
                     if !names.contains(&n) && !compiled.values.contains_key(&(layer.name.clone(), n.clone())) {
                         names.push(n);
                     }
@@ -2455,8 +3112,8 @@ impl Growing {
                 layer_values.push((i, names));
             }
         }
-        let fonts = desc.load_fonts(loader, |n| compiled.font(n).is_some());
-        let Placer { target, mut own, texels, rows: colourings, unavailable, .. } = placer;
+        let (fonts, new_font_sources) = desc.load_fonts_with_sources(loader, |n| compiled.font(n).is_some());
+        let Placer { target, mut own, texels: delta_texels, rows: delta_rows, unavailable, .. } = placer;
         // New named palettes after the new own rows (a named palette's row
         // counts from the first, wherever it is in the table).
         let size = tile_render_shared::PALETTE_SIZE as usize;
@@ -2469,7 +3126,7 @@ impl Growing {
             named.push((name.clone(), row + 1 - compiled.atlas.named_palettes.max(1)));
         }
         let (shelves, sprites, blits) = match target {
-            Target::Grow { rgba, index, blits, sprites } => ((rgba, index), sprites, blits),
+            Target::Grow { rgba, index, blits, sprites } => ((rgba, index), sprites, coalesce_shelf_blits(blits)),
             Target::Sizes(sprites) => (self.shelves.clone(), sprites, Vec::new()),
             Target::Atlas(_) => unreachable!("a growth places its sprites itself"),
         };
@@ -2485,12 +3142,16 @@ impl Growing {
             named,
             unavailable,
         };
-        // (Only now: nothing is added on error.)
+        // (Only now: nothing is added on error — commit small deltas only.)
         self.shelves = shelves;
-        self.texels = texels;
-        self.rows = colourings;
-        self.seen = seen;
-        self.sheet_len = sheet_len;
+        self.texels.extend(delta_texels);
+        self.rows.extend(delta_rows);
+        self.seen.extend(delta_seen);
+        for (k, v) in delta_sheet_len {
+            let e = self.sheet_len.entry(k).or_insert(0);
+            *e = (*e).max(v);
+        }
+        self.font_sources.extend(new_font_sources);
         Ok(growth)
     }
 }
@@ -2606,6 +3267,21 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// An empty placeholder description (`1×1` orthogonal grid, no sprites or
+    /// pages), useful for starting a viewer while the real atlas compiles.
+    pub fn empty() -> Compiled {
+        struct NoImages;
+        impl ImageLoader for NoImages {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                Err("empty description has no images".into())
+            }
+        }
+        Description::parse("grid = { layout = \"orthogonal\", step = [1, 1] }")
+            .expect("minimal grid")
+            .compile(&NoImages, 16)
+            .expect("minimal compiled")
+    }
+
     /// A copy without the atlas pixels (sprite placements, names, sets and
     /// layers kept): what everything but the atlas upload needs, at a
     /// fraction of the memory.
@@ -2743,16 +3419,161 @@ pub fn page_size(largest: u32, max_page: u32) -> u32 {
 /// The smallest box `[x, y, width, height]` holding every pixel of `img`
 /// that is not blank (alpha 0); `None` if all are.
 fn opaque_box(img: &RgbaImage) -> Option<[u32; 4]> {
-    let mut bounds: Option<[u32; 4]> = None; // left, top, right, bottom (inclusive)
-    for y in 0..img.height {
-        for x in 0..img.width {
-            if img.get(x, y)[3] != 0 {
-                let [l, t, r, b] = bounds.get_or_insert([x, y, x, y]);
-                (*l, *t, *r, *b) = ((*l).min(x), (*t).min(y), (*r).max(x), (*b).max(y));
+    let w = img.width as usize;
+    let h = img.height;
+    let (mut top, mut bottom, mut left, mut right) = (h, 0u32, img.width, 0u32);
+    for y in 0..h {
+        let row = &img.pixels[y as usize * w..(y as usize + 1) * w];
+        let Some(first) = row.iter().position(|px| px[3] != 0) else { continue };
+        let last = first + row[first..].iter().rposition(|px| px[3] != 0).unwrap();
+        if top == h { top = y; }
+        bottom = y;
+        left = left.min(first as u32);
+        right = right.max(last as u32);
+    }
+    (top < h).then(|| [left, top, right - left + 1, bottom - top + 1])
+}
+
+/// Allocation-free opaque bounding box directly over an indexed image sub-rect
+/// using a 256-entry alpha lookup table.
+fn opaque_box_indexed(img: &IndexImage, row_pal: &[u32], x0: u32, y0: u32, cw: u32, ch: u32) -> Option<[u32; 4]> {
+    let mut opaque = [false; 256];
+    for (i, &c) in row_pal.iter().take(256).enumerate() {
+        opaque[i] = (c >> 24) != 0;
+    }
+    let stride = img.width as usize;
+    let x0u = x0 as usize;
+    let cwu = cw as usize;
+    let (mut top, mut bottom, mut left, mut right) = (ch, 0u32, cw, 0u32);
+    for y in 0..ch {
+        let start = (y0 + y) as usize * stride + x0u;
+        let row = &img.pixels[start..start + cwu];
+        let Some(first) = row.iter().position(|&idx| opaque[idx as usize]) else { continue };
+        let last = first + row[first..].iter().rposition(|&idx| opaque[idx as usize]).unwrap();
+        if top == ch { top = y; }
+        bottom = y;
+        left = left.min(first as u32);
+        right = right.max(last as u32);
+    }
+    (top < ch).then(|| [left, top, right - left + 1, bottom - top + 1])
+}
+
+fn hash_toml_value(v: &toml::Value, h: &mut impl Hasher) {
+    match v {
+        toml::Value::String(s) => { 0u8.hash(h); s.hash(h); }
+        toml::Value::Integer(i) => { 1u8.hash(h); i.hash(h); }
+        toml::Value::Float(f) => { 2u8.hash(h); f.to_bits().hash(h); }
+        toml::Value::Boolean(b) => { 3u8.hash(h); b.hash(h); }
+        toml::Value::Datetime(d) => { 4u8.hash(h); d.to_string().hash(h); }
+        toml::Value::Array(a) => {
+            5u8.hash(h);
+            a.len().hash(h);
+            for item in a {
+                hash_toml_value(item, h);
             }
         }
+        toml::Value::Table(t) => {
+            6u8.hash(h);
+            hash_toml_table(t, h);
+        }
     }
-    bounds.map(|[l, t, r, b]| [l, t, r - l + 1, b - t + 1])
+}
+
+fn hash_toml_table(t: &toml::Table, h: &mut impl Hasher) {
+    t.len().hash(h);
+    for (k, v) in t {
+        k.hash(h);
+        hash_toml_value(v, h);
+    }
+}
+
+fn matching_pair<'n>(
+    pattern: &str,
+    names: impl Iterator<Item = &'n String>,
+    base_sheet_len: &HashMap<String, u32>,
+    delta_sheet_len: &HashMap<String, u32>,
+) -> Vec<String> {
+    let prefix = pattern.strip_suffix('*').unwrap_or(pattern);
+    let mut matched: Vec<&String> = names.filter(|n| n.starts_with(prefix)).collect();
+    matched.sort();
+    if let Some(sheet) = prefix.strip_suffix('/').filter(|s| base_sheet_len.contains_key(*s) || delta_sheet_len.contains_key(*s)) {
+        matched.sort_by_key(|n| n[sheet.len() + 1..].parse::<u32>().unwrap_or(u32::MAX));
+    }
+    matched.into_iter().cloned().collect()
+}
+
+/// Coalesces consecutive side-by-side blits on the same `(is_rgba, page, y)`
+/// shelf row (`next.x == cur.x + cur.w`) into one wider horizontal strip blit.
+/// This sharply reduces per-blit WebGPU 256-byte row-pitch alignment waste and
+/// encoder command counts on narrow sprites (such as bitmap font glyphs and
+/// unit frames), while preserving exact texels because `Shelves` never places
+/// another sprite underneath a shorter sprite on the same shelf.
+fn coalesce_shelf_blits(blits: Vec<Blit>) -> Vec<Blit> {
+    if blits.len() < 8 {
+        return blits;
+    }
+    let dims = |b: &Blit| -> (bool, u32, u32) {
+        match &b.pixels {
+            BlitPixels::Rgba(i) => (true, i.width, i.height),
+            BlitPixels::Index(i) => (false, i.width, i.height),
+        }
+    };
+    let mut out: Vec<Blit> = Vec::with_capacity(blits.len());
+    let mut i = 0;
+    while i < blits.len() {
+        let (rgba0, w0, h0) = dims(&blits[i]);
+        let page0 = blits[i].page;
+        let x0 = blits[i].x;
+        let y0 = blits[i].y;
+        let mut end = i + 1;
+        let mut total_w = w0;
+        let mut max_h = h0;
+        let mut area_sum = u64::from(w0) * u64::from(h0);
+        while end < blits.len() {
+            let b = &blits[end];
+            let (rgba, w, h) = dims(b);
+            if rgba != rgba0 || b.page != page0 || b.y != y0 || b.x != x0 + total_w {
+                break;
+            }
+            let next_w = total_w + w;
+            let next_h = max_h.max(h);
+            let next_area = area_sum + u64::from(w) * u64::from(h);
+            // Avoid excessive transparent padding if a very tall sprite shares
+            // a shelf with tiny ones.
+            if u64::from(next_w) * u64::from(next_h) > next_area.saturating_mul(2) + 256 {
+                break;
+            }
+            total_w = next_w;
+            max_h = next_h;
+            area_sum = next_area;
+            end += 1;
+        }
+        if end == i + 1 {
+            out.push(blits[i].clone());
+        } else if rgba0 {
+            let mut strip = RgbaImage::new(total_w, max_h);
+            let mut dx = 0u32;
+            for b in &blits[i..end] {
+                if let BlitPixels::Rgba(img) = &b.pixels {
+                    strip.blit(img, 0, 0, img.width, img.height, dx, 0);
+                    dx += img.width;
+                }
+            }
+            out.push(Blit { page: page0, x: x0, y: y0, pixels: BlitPixels::Rgba(strip) });
+        } else {
+            let mut strip = IndexImage::new(total_w, max_h);
+            let mut dx = 0u32;
+            for b in &blits[i..end] {
+                if let BlitPixels::Index(img) = &b.pixels {
+                    strip.blit(img, 0, 0, img.width, img.height, dx, 0);
+                    dx += img.width;
+                }
+            }
+            out.push(Blit { page: page0, x: x0, y: y0, pixels: BlitPixels::Index(strip) });
+        }
+        i = end;
+    }
+    out
 }
 
 /// Sampling policy for a declared sprite sheet. Only pure background
@@ -4560,5 +5381,259 @@ mod tests {
             assert_eq!(gpu.render(&mut renderer, &tile_render::Camera { downscale: 2, ..camera }, 0, [0, 0, 0, 255]), want, "GPU, camera at ({x}, {y})");
             assert!(want.pixels.iter().filter(|p| p[..3] != [0, 0, 0]).count() > 400);
         }
+    }
+
+    fn reference_outline(sprite: &RgbaImage, width: u32, color: [u8; 4], smooth: bool) -> RgbaImage {
+        let t = width as i32;
+        let (w, h) = (sprite.width as i32 + 2 * t, sprite.height as i32 + 2 * t);
+        let opaque = |x: i32, y: i32| {
+            let (sx, sy) = (x - t, y - t);
+            sx >= 0 && sy >= 0 && sx < sprite.width as i32 && sy < sprite.height as i32 && sprite.get(sx as u32, sy as u32)[3] != 0
+        };
+        let mut outside = vec![false; (w * h) as usize];
+        let mut stack: Vec<(i32, i32)> = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)])).collect();
+        while let Some((x, y)) = stack.pop() {
+            if x < 0 || y < 0 || x >= w || y >= h || outside[(y * w + x) as usize] || opaque(x, y) { continue; }
+            outside[(y * w + x) as usize] = true;
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] { stack.push((x + dx, y + dy)); }
+        }
+        RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            if !outside[(y * w + x) as usize] { return [0; 4]; }
+            if !smooth {
+                let near = (-t..=t).any(|dy| (-t..=t).any(|dx| dx * dx + dy * dy <= t * t + t && opaque(x + dx, y + dy)));
+                return if near { color } else { [0; 4] };
+            }
+            let mut nearest = f32::MAX;
+            for dy in -t..=t {
+                for dx in -t..=t {
+                    if !opaque(x + dx, y + dy) { continue; }
+                    let a = (dx.abs() as f32 - 0.5).max(0.0);
+                    let b = (dy.abs() as f32 - 0.5).max(0.0);
+                    nearest = nearest.min(a * a + b * b);
+                }
+            }
+            let cov = (t as f32 + 0.5 - nearest.sqrt()).clamp(0.0, 1.0);
+            if cov > 0.0 { color.map(|c| (c as f32 * cov).round() as u8) } else { [0; 4] }
+        })
+    }
+
+    #[test]
+    fn separable_edt_outline_matches_bruteforce_bit_for_bit() {
+        let src = RgbaImage::from_fn(48, 36, |x, y| {
+            let ring = (x as i32 - 22).pow(2) + (y as i32 - 17).pow(2);
+            let on = (49..=169).contains(&ring) || (x == 0 && y == 0) || (x == 47 && y == 35) || (x == 3 && y == 18);
+            if on { [10, 20, 30, 255] } else { [0; 4] }
+        });
+        let color = [220, 180, 90, 217];
+        for smooth in [false, true] {
+            for width in 1..=8 {
+                let got = outline(&src, width, color, smooth);
+                let want = reference_outline(&src, width, color, smooth);
+                assert_eq!(got, want, "mismatch at smooth={smooth} width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_size_matches_generate_image_for_all_prefixes() {
+        struct EmptyLoader;
+        impl ImageLoader for EmptyLoader {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                Err("unexpected load".into())
+            }
+        }
+        let cases = [
+            "solid:17,34,51,255:16x12",
+            "line:255,255,255,255:12,8:3",
+            "arrow:255,215,0,255:20x28",
+            "marker_shadow:0,0,0,128:24x12",
+            "crosshair:255,0,0,255:24x24",
+            "pointer:255,255,255,255:20x20",
+            "gilded_arrow:220,180,60,255:32x40",
+            "gilded_arrow:220,180,60,255:32x40@3",
+            "panes:200,200,200,255:32x24:vertical11:free",
+            "rects:40x24;255,0,255,255:0,0,40,24",
+            "glyphs:255,255,255,255:0,0,0,255:2",
+            "hourglass:18x26:4",
+        ];
+        for src in cases {
+            let size = Description::generated_size(src).unwrap().unwrap_or_else(|e| panic!("{src}: {e}"));
+            let img = Description::generate_image(src).unwrap().unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert_eq!(size, (img.width, img.height), "size mismatch for {src}");
+        }
+        // `pixels = false` compile produces identical sprite dimensions without decoding pixels.
+        let text = "[grid]\nlayout = \"orthogonal\"\nstep = [16, 16]\n\
+            [images.ga]\nsource = \"gilded_arrow:220,180,60,255:32x40@2\"\n\
+            [images.hc]\nsource = \"hourglass:18x26:4\"\n\
+            [sheets.ga]\nimage = \"ga\"\ncell = [32, 40]\n\
+            [sheets.hc]\nimage = \"hc\"\ncell = [18, 26]\n";
+        let desc = Description::parse(text).unwrap();
+        let full = desc.compile(&EmptyLoader, 256).unwrap();
+        let layout = desc.compile_layout(&EmptyLoader, 256).unwrap();
+        assert_eq!(full.sprite_names, layout.sprite_names);
+        assert_eq!(full.atlas.sprites.len(), layout.atlas.sprites.len());
+        for (f, l) in full.atlas.sprites.iter().zip(&layout.atlas.sprites) {
+            assert_eq!((f.width, f.height, f.anchor_x, f.anchor_y), (l.width, l.height, l.anchor_x, l.anchor_y));
+        }
+    }
+
+    #[test]
+    fn parallel_compile_and_grow_match_sequential_bit_for_bit() {
+        struct SyncLoader;
+        impl ImageLoader for SyncLoader {
+            fn load(&self, source: &str, options: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                Blobs.load(source, options)
+            }
+            fn indexed(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<IndexedFrame>>, String> {
+                if !source.starts_with("idx_") { return Ok(None); }
+                let seed = source.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+                let transparent: Vec<u8> = options.get("transparent")
+                    .and_then(|t| t.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_integer().map(|n| n as u8)).collect())
+                    .unwrap_or_else(|| vec![254, 255]);
+                let mut pal = [[0u8; 4]; 256];
+                for i in 0..256 {
+                    pal[i] = if transparent.contains(&(i as u8)) {
+                        [0, 0, 0, 0]
+                    } else {
+                        [i as u8, seed.wrapping_add(i as u8), 200, 255]
+                    };
+                }
+                let pixels = IndexImage::from_fn(48, 24, |x, y| {
+                    if x % 16 == 0 || y % 12 == 0 { 255 }
+                    else if x % 16 == 1 { 254 }
+                    else { ((x + y + u32::from(seed)) % 200) as u8 }
+                });
+                Ok(Some(vec![IndexedFrame { pixels, palette: pal.to_vec() }]))
+            }
+            fn indexed_palettes(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<Vec<[u8; 4]>>>, String> {
+                Ok(self.indexed(source, options)?.map(|v| v.into_iter().map(|f| f.palette).collect()))
+            }
+        }
+        let base_toml = "[grid]\nlayout = \"staggered\"\nstep = [32, 16]\n\
+            [blank_loader]\ntransparent = [255]\n\
+            [images.rgba]\nsource = \"rgba\"\n\
+            [images.idx0]\nsource = \"idx_a\"\n\
+            [images.idx1]\nsource = \"idx_b\"\n\
+            [images.ga]\nsource = \"gilded_arrow:220,180,60,255:24x32\"\n\
+            [sheets.r]\nimage = \"rgba\"\ncell = [16, 12]\nsample_from = \"box\"\n\
+            [sheets.i0]\nimage = \"idx0\"\ncell = [16, 12]\nsample_from = \"box\"\n\
+            [sheets.i1]\nimage = \"idx1\"\ncell = [16, 12]\nsample_from = \"box\"\n\
+            [sheets.g]\nimage = \"ga\"\ncell = [24, 32]\n\
+            [[layers]]\nname = \"main\"\nsets = [\"i0/*\", \"i1/*\"]\n";
+        let add_toml = "[images.idx2]\nsource = \"idx_c\"\n\
+            [images.idx3]\nsource = \"idx_d\"\n\
+            [sheets.i2]\nimage = \"idx2\"\ncell = [16, 12]\nsample_from = \"box\"\n\
+            [sheets.i3]\nimage = \"idx3\"\ncell = [16, 12]\nsample_from = \"box\"\n";
+        let desc = Description::parse(base_toml).unwrap();
+        let (mut seq_c, mut seq_g) = desc.compile_growing(&SyncLoader, 256, true).unwrap();
+        let (mut par_c, mut par_g) = desc.compile_growing_parallel(&SyncLoader, 256, true).unwrap();
+        assert_eq!(seq_c.atlas.sprites, par_c.atlas.sprites);
+        assert_eq!(seq_c.atlas.palettes, par_c.atlas.palettes);
+        assert_eq!(seq_c.atlas.pages, par_c.atlas.pages);
+        assert_eq!(seq_c.atlas.index_pages, par_c.atlas.index_pages);
+        assert_eq!(seq_c.sprite_names, par_c.sprite_names);
+        let g_seq = seq_g.grow(&seq_c, add_toml, &SyncLoader).unwrap();
+        let g_par = par_g.grow_parallel(&par_c, add_toml, &SyncLoader).unwrap();
+        // Coalesced shelf blits produce fewer blits than sprites while preserving exact atlas pixels.
+        assert!(g_seq.atlas.blits.len() < g_seq.atlas.sprites.len());
+        assert_eq!(g_seq.atlas.sprites, g_par.atlas.sprites);
+        assert_eq!(g_seq.atlas.palettes, g_par.atlas.palettes);
+        seq_c.apply(&g_seq);
+        par_c.apply(&g_par);
+        assert_eq!(seq_c.atlas.sprites, par_c.atlas.sprites);
+        assert_eq!(seq_c.atlas.pages, par_c.atlas.pages);
+        assert_eq!(seq_c.atlas.index_pages, par_c.atlas.index_pages);
+    }
+
+    #[test]
+    fn compact_font_sheets_match_legacy_per_glyph_sheets() {
+        struct GlyphSheetLoader;
+        impl ImageLoader for GlyphSheetLoader {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                Ok(vec![RgbaImage::from_fn(64, 16, |x, y| {
+                    if x % 16 > 0 && y > 1 && y < 14 { [(x * 3) as u8, (y * 15) as u8, 200, 255] } else { [0; 4] }
+                })])
+            }
+        }
+        let legacy = "[grid]\nlayout = \"orthogonal\"\nstep = [16, 16]\n\
+            [images.f]\nsource = \"font\"\n\
+            [sheets.t_0]\nimage = \"f\"\norigin = [0, 0]\ncell = [8, 12]\ngrid = [1, 1]\nanchor = [-1, 10]\ngroup = \"t\"\nfirst_index = 0\n\
+            [sheets.t_1]\nimage = \"f\"\norigin = [16, 0]\ncell = [10, 12]\ngrid = [1, 1]\nanchor = [0, 10]\ngroup = \"t\"\nfirst_index = 1\n\
+            [sheets.t_2]\nimage = \"f\"\norigin = [32, 0]\ncell = [12, 12]\ngrid = [1, 1]\nanchor = [2, 9]\ngroup = \"t\"\nfirst_index = 2\n\
+            [sheets.t_3]\nimage = \"f\"\norigin = [48, 0]\ncell = [14, 12]\ngrid = [1, 1]\nanchor = [1, 10]\ngroup = \"t\"\nfirst_index = 3\n";
+        let compact = "[grid]\nlayout = \"orthogonal\"\nstep = [16, 16]\n\
+            [images.f]\nsource = \"font\"\n\
+            [font_sheets.t]\nimage = \"f\"\nglyphs = [\n\
+              [0, 0, 0, 8, 12, -1, 10],\n\
+              [1, 16, 0, 10, 12, 0, 10],\n\
+              [2, 32, 0, 12, 12, 2, 9],\n\
+              [3, 48, 0, 14, 12, 1, 10],\n\
+            ]\n";
+        let c_leg = Description::parse(legacy).unwrap().compile(&GlyphSheetLoader, 256).unwrap();
+        let c_com = Description::parse(compact).unwrap().compile(&GlyphSheetLoader, 256).unwrap();
+        assert_eq!(c_leg.sprite_names, c_com.sprite_names);
+        assert_eq!(c_leg.atlas.sprites, c_com.atlas.sprites);
+        assert_eq!(c_leg.atlas.pages, c_com.atlas.pages);
+        for k in 0..4 {
+            assert_eq!(c_leg.set(&format!("t/{k}")), c_com.set(&format!("t/{k}")));
+        }
+    }
+
+    #[test]
+    fn binary_cache_roundtrip_metadata_and_grow() {
+        let text = "[grid]\nlayout = \"staggered\"\nstep = [32, 16]\n\
+            [blank_loader]\ntransparent = [255]\n\
+            [images.a]\nsource = \"a\"\n\
+            [sheets.s]\nimage = \"a\"\ncell = [16, 12]\nsample_from = \"box\"\n\
+            [[layers]]\nname = \"l\"\nsets = [\"s/*\"]\n";
+        let desc = Description::parse(text).unwrap();
+        let (orig_c, mut orig_g) = desc.compile_growing(&Blobs, 256, true).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "render-desc-cache-test-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let key = 0x1234_5678_9ABC_DEF0u64;
+        cache::write_cache(&path, key, &orig_c, &orig_g).unwrap();
+        // Wrong key is rejected.
+        assert!(cache::read_cache(&path, key ^ 1, &Blobs).is_none());
+        // Metadata-only load skips pixel pages and yields pixels=false Growing.
+        let (meta_c, meta_g) = cache::read_cache_metadata(&path, key, &Blobs).expect("meta hit");
+        assert!(!meta_g.pixels());
+        assert!(meta_c.atlas.pages.is_empty() && meta_c.atlas.index_pages.is_empty());
+        assert_eq!(meta_c.atlas.sprites, orig_c.atlas.sprites);
+        assert_eq!(meta_c.sprite_names, orig_c.sprite_names);
+        assert_eq!(meta_c.fonts.len(), orig_c.fonts.len());
+        // Full cache load restores exact atlas, sets, layers, and Growing state.
+        let (mut loaded_c, mut loaded_g) = cache::read_cache(&path, key, &Blobs).expect("full hit");
+        assert_eq!(loaded_c.atlas.sprites, orig_c.atlas.sprites);
+        assert_eq!(loaded_c.atlas.palettes, orig_c.atlas.palettes);
+        assert_eq!(loaded_c.atlas.pages, orig_c.atlas.pages);
+        assert_eq!(loaded_c.atlas.index_pages, orig_c.atlas.index_pages);
+        assert_eq!(loaded_c.sprite_names, orig_c.sprite_names);
+        assert_eq!(loaded_c.layers.len(), orig_c.layers.len());
+        for (l, o) in loaded_c.layers.iter().zip(&orig_c.layers) {
+            assert_eq!((&l.name, &l.lut, l.offset, l.blend, l.pass), (&o.name, &o.lut, o.offset, o.blend, o.pass));
+        }
+        for name in orig_c.set_ids.keys() {
+            assert_eq!(loaded_c.set(name), orig_c.set(name));
+        }
+        // Subsequent grow works cleanly after cache restore without overwriting cached pages.
+        let add = "[images.b]\nsource = \"b\"\n[sheets.t]\nimage = \"b\"\ncell = [16, 12]\n";
+        let g1 = orig_g.grow(&orig_c, add, &Blobs).unwrap();
+        let g2 = loaded_g.grow(&loaded_c, add, &Blobs).unwrap();
+        assert_eq!(g1.sprite_names, g2.sprite_names);
+        assert_eq!(g1.atlas.sprites.len(), g2.atlas.sprites.len());
+        loaded_c.apply(&g2);
+        assert!(loaded_c.set("t/0").is_some());
+        // Corrupted payload is rejected.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(cache::read_cache(&path, key, &Blobs).is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

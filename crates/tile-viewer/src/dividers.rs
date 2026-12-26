@@ -130,6 +130,12 @@ impl Segment {
     /// The glass bar drawing it, exactly as thick as the segment (its
     /// wall); `junction`: the thickness of a divider it meets.
     pub fn glass(&self, junction: i32) -> GlassBar {
+        self.glass_with_halo(junction, 0.28)
+    }
+
+    /// Like [`Segment::glass`], sizing the halo clip from the configured
+    /// effect halo ratio instead of the default 0.28.
+    pub fn glass_with_halo(&self, junction: i32, halo_ratio: f32) -> GlassBar {
         let t = self.band.thickness();
         let run = |end: End| match end {
             // (Its round cap beyond the window.)
@@ -140,8 +146,8 @@ impl Segment {
             End::Free => 0,
         };
         let along = (self.along.0 - run(self.ends[0]), self.along.1 + run(self.ends[1]));
-        // (The halo: the application frame effect, 0.28 of the rim.)
-        let halo = (t as f32 / 2.0 * 0.28).ceil() as i32 + 1;
+        let ratio = if halo_ratio.is_finite() && halo_ratio >= 0.0 { halo_ratio } else { 0.28 };
+        let halo = (t as f32 / 2.0 * ratio).ceil() as i32 + 1;
         let shown = |at: i32, end: End, out: i32| if end == End::Junction { at } else { at + out };
         let (a0, a1) = (shown(self.along.0, self.ends[0], -halo - run(self.ends[0])), shown(self.along.1, self.ends[1], halo + run(self.ends[1])));
         let [x, y, w, h] = self.band.rect_of((a0, a1));
@@ -228,11 +234,16 @@ impl Dividers {
     /// The segments with their glass bars in drawing order: those ending
     /// against another divider first, the ones they end against over them.
     pub fn glass_order(&self) -> Vec<(Segment, GlassBar)> {
+        self.glass_order_with_halo(0.28)
+    }
+
+    /// Like [`Dividers::glass_order`], using `halo_ratio` for halo clipping.
+    pub fn glass_order_with_halo(&self, halo_ratio: f32) -> Vec<(Segment, GlassBar)> {
         let meeting = |kind: Kind| match kind {
             Kind::Split => self.strip.map_or(0, |b| b.thickness()),
             Kind::Strip => self.split.map_or(0, |b| b.thickness()),
         };
-        let mut out: Vec<_> = self.segments.iter().map(|s| (*s, s.glass(meeting(s.band.kind)))).collect();
+        let mut out: Vec<_> = self.segments.iter().map(|s| (*s, s.glass_with_halo(meeting(s.band.kind), halo_ratio))).collect();
         out.sort_by_key(|(_, g)| g.on_top);
         out
     }

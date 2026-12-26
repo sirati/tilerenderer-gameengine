@@ -8,18 +8,21 @@ use crate::ViewerError;
 #[cfg(target_os = "macos")]
 mod bitmap;
 
+#[allow(dead_code)]
 pub(crate) enum Presentation {
     Window(wgpu::Surface<'static>),
     #[cfg(target_os = "macos")]
     Bitmap(bitmap::Presenter),
 }
 
+#[allow(dead_code)]
 pub(crate) enum Frame {
     Window(wgpu::SurfaceTexture),
     #[cfg(target_os = "macos")]
     Bitmap(wgpu::Texture),
 }
 
+#[allow(dead_code)]
 impl Frame {
     pub(crate) fn texture(&self) -> &wgpu::Texture {
         match self {
@@ -30,6 +33,7 @@ impl Frame {
     }
 }
 
+#[allow(dead_code)]
 impl Presentation {
     #[cfg(target_os = "macos")]
     pub(crate) fn bitmap(

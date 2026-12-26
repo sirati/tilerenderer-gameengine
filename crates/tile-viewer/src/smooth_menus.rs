@@ -667,9 +667,13 @@ impl SmoothMenus {
     /// it: the next frame must start from the driver's own sprites again.
     pub fn patched(&self) -> bool { self.patched }
 
-    /// Clear a held gesture on focus loss.
+    /// Clear held and active trackpad gestures on focus loss.
     pub fn focus_lost(&mut self) {
-        for l in &mut self.lists { l.held = 0 }
+        for l in &mut self.lists {
+            l.held = 0;
+            l.gesture = None;
+            l.slider_from = None;
+        }
         self.hover = None;
     }
 

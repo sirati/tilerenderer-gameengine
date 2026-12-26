@@ -561,3 +561,19 @@ fn where_the_games_thumb_was_its_track_shows() {
     }
     assert!(moved >= 5, "the thumb was shown away from the game's: {moved}");
 }
+
+#[test]
+fn focus_lost_clears_scrollbar_drag_gesture_and_slider_from() {
+    let mut sim = sim_with_bar(true);
+    // Start dragging the scrollbar thumb.
+    let grip = Input::MouseButton { button: Button::Left, down: true, x: 103, y: 20 };
+    assert!(sim.route(grip).is_empty());
+    assert!(sim.state.lists[0].gesture.is_some());
+    // Losing window focus must drop the drag gesture so subsequent mouse
+    // moves pass through instead of being swallowed forever.
+    sim.state.focus_lost();
+    assert!(sim.state.lists[0].gesture.is_none());
+    assert!(sim.state.lists[0].slider_from.is_none());
+    let move_ev = Input::MouseMove { x: 250, y: 250 };
+    assert_eq!(sim.route(move_ev.clone()), vec![move_ev]);
+}

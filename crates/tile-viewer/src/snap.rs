@@ -191,9 +191,6 @@ pub const SCROLL_SMOOTHING: f64 = 0.1;
 /// entries tell.
 pub const DEFAULT_SCROLL_STEP: f64 = 16.0;
 
-/// One notch, as `Input::Wheel` counts them.
-const NOTCH: i32 = 120;
-
 /// How long the menus are all closed (seconds) before a mode the player
 /// turned off in them may come on by itself again: a driver going from
 /// one menu back to another (a talk closing, its advisor's screen coming
@@ -1463,6 +1460,7 @@ impl SnapInput {
 
     /// The targets in `scene` as `layout` shows them, and the view a click
     /// captures the mouse in.
+    #[cfg(test)]
     fn targets(scene: &scene::Scene, layout: &Layout) -> Vec<Target> {
         Self::targets_of(&scene.interactables, layout)
     }

@@ -91,13 +91,25 @@ pub struct ViewerConfig {
     pub launcher_scale: Option<f64>,
     /// Where the user's settings are kept (`viewer_settings::Settings::load`).
     pub settings_path: std::path::PathBuf,
+    /// Optional application-specific fallback settings used when `settings_path`
+    /// is missing or omits fields (defaults to `viewer_settings::Settings::default()`).
+    pub default_settings: Option<viewer_settings::Settings>,
+    /// Optional on-disk path for persisting the GPU pipeline cache across runs
+    /// (falls back to `TILE_RENDER_PIPELINE_CACHE` when unset).
+    pub pipeline_cache_path: Option<std::path::PathBuf>,
+    /// Initial atlas page capacity `(rgba_pages, index_pages)` to pre-reserve
+    /// on the GPU so early growths avoid texture-array resizes.
+    pub initial_atlas_reserve: (u32, u32),
+    /// Per-step upload budget in bytes used before the first frame is presented
+    /// (startup transfers); interactive background growths still use 4 MiB.
+    pub startup_transfer_budget: u64,
     /// Behaviour plugged in by crates built on the viewer (`extension`).
     pub extensions: extension::Extensions,
 }
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { shaders: SHADERS, title: "tile-viewer".into(), application_icon: None, size: (1280, 960), fullscreen: false, clear: [0, 0, 0, 255], overhang: (0, 0, 0, 0), process_dpi_aware: true, native_thread_init: None, recording_dir: None, startup_ready_file: None, launcher_scale: None, settings_path: viewer_settings::Settings::default_path_for("tile-viewer", "TILE_VIEWER_SETTINGS"), extensions: extension::Extensions::default() }
+        Self { shaders: SHADERS, title: "tile-viewer".into(), application_icon: None, size: (1280, 960), fullscreen: false, clear: [0, 0, 0, 255], overhang: (0, 0, 0, 0), process_dpi_aware: true, native_thread_init: None, recording_dir: None, startup_ready_file: None, launcher_scale: None, settings_path: viewer_settings::Settings::default_path_for("tile-viewer", "TILE_VIEWER_SETTINGS"), default_settings: None, pipeline_cache_path: None, initial_atlas_reserve: (0, 0), startup_transfer_budget: 32 << 20, extensions: extension::Extensions::default() }
     }
 }
 
@@ -147,6 +159,10 @@ struct Shared {
     /// Highest generation committed to the drawing renderer. CPU art
     /// publication and replacement requests do not advance this.
     uploaded: AtomicU64,
+    /// Adapter's `max_texture_dimension_2d`, published as soon as the viewer's
+    /// GPU worker selects an adapter (0 until known).
+    max_texture_dimension: std::sync::atomic::AtomicU32,
+    adapter_wake: handoff::Wake,
 }
 
 #[derive(Clone)]
@@ -172,6 +188,43 @@ impl Assets {
         Self::with_whole(Some(compiled), 1)
     }
 
+    /// Creates an empty generation-0 placeholder so the viewer window and GPU
+    /// device can initialize concurrently while the first real atlas compiles
+    /// on another thread; publish generation 1 via [`Assets::set`] when ready.
+    pub fn pending() -> Self {
+        Self::with_whole(Some(Arc::new(Compiled::empty())), 0)
+    }
+
+    /// Returns the viewer adapter's `max_texture_dimension_2d` once selected.
+    pub fn max_texture_dimension(&self) -> Option<u32> {
+        let dim = self.0.max_texture_dimension.load(std::sync::atomic::Ordering::Acquire);
+        (dim > 0).then_some(dim)
+    }
+
+    /// Waits up to `timeout` for the viewer GPU worker to select an adapter
+    /// and report its `max_texture_dimension_2d`.
+    pub fn wait_max_texture_dimension(&self, timeout: Duration) -> Option<u32> {
+        if let Some(dim) = self.max_texture_dimension() {
+            return Some(dim);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(dim) = self.max_texture_dimension() {
+                return Some(dim);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self.max_texture_dimension();
+            }
+            self.0.adapter_wake.wait(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
+    pub(crate) fn set_max_texture_dimension(&self, dim: u32) {
+        self.0.max_texture_dimension.store(dim, std::sync::atomic::Ordering::Release);
+        self.0.adapter_wake.ring();
+    }
+
     fn with_whole(compiled: Option<Arc<Compiled>>, generation: u64) -> Self {
         let shared = Shared {
             whole: handoff::Latest::new(),
@@ -180,6 +233,8 @@ impl Assets {
             added: handoff::Mailbox::new(),
             latest: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
+            max_texture_dimension: std::sync::atomic::AtomicU32::new(0),
+            adapter_wake: handoff::Wake::new(),
         };
         let assets = Self(Arc::new(shared));
         assets.publish(compiled, generation, (0, 0));
@@ -1316,6 +1371,7 @@ fn render_planned_inner(
     let plan = scaling::plan(window, scene.screen_size, resolution).for_scene(scene, rect_of);
     let mut layout = layout::Layout::default();
     layout.effects_enabled = config.shaders.effect.is_some();
+    layout.effect_halo_ratio = config.shaders.effect_halo_ratio;
     layout.apply_settings(settings);
     layout.grid_step = compiled.step;
     layout.driver_screen = Some(plan.screen);
@@ -1403,6 +1459,7 @@ async fn show_with(
 pub fn arranged_frame(compiled: &Compiled, scene: &Scene, size: (u32, u32), config: &ViewerConfig) -> layout::Frame {
     let mut layout = layout::Layout::default();
     layout.effects_enabled = config.shaders.effect.is_some();
+    layout.effect_halo_ratio = config.shaders.effect_halo_ratio;
     layout.grid_step = compiled.step;
     layout.frame(scene, size, config.overhang, interface_rects(compiled, scene), Some(world_bounds(compiled, scene)))
 }
@@ -1448,6 +1505,7 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
     let native_thread_init = config.native_thread_init;
     let running_extensions = config.extensions.build();
     let settings_path = config.settings_path.clone();
+    let default_settings = config.default_settings.clone();
     let mut app = App {
         stop,
         config,
@@ -1521,7 +1579,6 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
         frames_presented: 0,
         diagnostics: profile::env_on("TILE_VIEWER_PROFILE").then(render_worker::AppDiagnostics::new),
         frame_log: frame_times().then(fps::FrameLog::default),
-        beside_drawn: None,
         unlock_pending: None,
         machine: cursor::Machine::default(),
         system_pointer: (0, 0),
@@ -1550,7 +1607,7 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
         host_closed: false,
     };
     // The arrangement to start with: the user's settings.
-    app.set_settings(load_settings(&settings_path));
+    app.set_settings(load_settings(&settings_path, default_settings.as_ref()));
     app
 }
 
@@ -1661,12 +1718,13 @@ mod host_app {
     }
 }
 
-/// The settings saved at `path` (`ViewerConfig::settings_path`); the
-/// defaults if there are none or they do not load (logged).
-fn load_settings(path: &std::path::Path) -> viewer_settings::Settings {
-    viewer_settings::Settings::load(&path).unwrap_or_else(|e| {
+/// The settings saved at `path` (`ViewerConfig::settings_path`); `default` (or
+/// `Settings::default()`) if there are none or they do not load (logged).
+fn load_settings(path: &std::path::Path, default: Option<&viewer_settings::Settings>) -> viewer_settings::Settings {
+    let fallback = default.cloned().unwrap_or_default();
+    viewer_settings::Settings::load_or(path, || fallback.clone()).unwrap_or_else(|e| {
         log::warn!("viewer settings: {e}; using the defaults");
-        viewer_settings::Settings::default()
+        fallback
     })
 }
 
@@ -1837,10 +1895,8 @@ struct App {
     latency_logged: Instant,
     frames_presented: u32,
     diagnostics: Option<render_worker::AppDiagnostics>,
-    /// Frame times for the log (`TILE_VIEWER_FRAME_TIMES`), and the world
-    /// last drawn beside a screen (`scene::Beside`, for the log).
+    /// Frame times for the log (`TILE_VIEWER_FRAME_TIMES`).
     frame_log: Option<fps::FrameLog>,
-    beside_drawn: Option<(scene::WorldShape, Option<[i32; 4]>)>,
     /// What happens to the system pointer after the next frame (see
     /// `unlock_after_frame`).
     unlock_pending: Option<Unlock>,
@@ -2064,6 +2120,49 @@ mod frame_clock_tests {
         clock.configure(None);
         let now = Instant::now();
         assert_eq!(clock.next(now), now);
+    }
+
+    #[test]
+    fn show_clock_mode_transitions_stay_monotonic_without_underflow() {
+        let base = Instant::now();
+        let slow = Duration::from_millis(16);
+        let fast = Duration::from_millis(8);
+        let mut clock = ShowClock::default();
+        let mut drawn_at: Option<Instant> = None;
+        let step = |clock: &mut ShowClock, drawn_at: &mut Option<Instant>, raw_now: Instant| -> Duration {
+            let next = clock.next(raw_now);
+            let clamped = drawn_at.map_or(next, |at| at.max(next));
+            match drawn_at.replace(clamped) {
+                Some(at) => clamped.saturating_duration_since(at),
+                None => Duration::ZERO,
+            }
+        };
+        clock.configure(Some(slow));
+        assert_eq!(step(&mut clock, &mut drawn_at, base), Duration::ZERO);
+        // Switching to uncapped immediately after a future vsync target must
+        // never panic or move `drawn_at` backwards.
+        clock.configure(None);
+        assert_eq!(step(&mut clock, &mut drawn_at, base + Duration::from_millis(4)), Duration::ZERO);
+        assert_eq!(drawn_at, Some(base + slow));
+        // Switching to a faster refresh rate stays monotonic as well.
+        clock.configure(Some(fast));
+        assert_eq!(step(&mut clock, &mut drawn_at, base + Duration::from_millis(5)), Duration::ZERO);
+        assert_eq!(step(&mut clock, &mut drawn_at, base + Duration::from_millis(12)), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn assets_pending_wakes_waiters_when_adapter_limit_is_published() {
+        let assets = super::Assets::pending();
+        assert_eq!(assets.latest(), 0);
+        assert_eq!(assets.max_texture_dimension(), None);
+        let publisher = assets.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            publisher.set_max_texture_dimension(16_384);
+        });
+        assert_eq!(assets.wait_max_texture_dimension(Duration::from_secs(2)), Some(16_384));
+        assert_eq!(assets.max_texture_dimension(), Some(16_384));
+        handle.join().unwrap();
     }
 
     #[test]
@@ -2671,8 +2770,14 @@ impl PreparingArt {
         self.pending = None;
     }
 
+    #[cfg(test)]
     fn advance(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, active_renderer: &TileRenderer, assets: &mut ArtInbox, scene_assets: u64) -> Result<(u64, bool), tile_render::renderer::AtlasTransferError> {
+        self.advance_with_budget(device, queue, active_renderer, assets, scene_assets, ATLAS_PART)
+    }
+
+    fn advance_with_budget(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, active_renderer: &TileRenderer, assets: &mut ArtInbox, scene_assets: u64, budget: u64) -> Result<(u64, bool), tile_render::renderer::AtlasTransferError> {
         use tile_render::renderer::AtlasTransferError;
+        let budget = budget.max(ATLAS_PART);
         self.renderer.poll_atlas_transfers(device);
         if self.failed || self.obsolete { return Ok((0, false)) }
         // Collect only the prefix required by the scene, never optional
@@ -2708,7 +2813,7 @@ impl PreparingArt {
         if let Some(mut p) = self.pending.take() {
             if !p.started {
                 let minimum = if matches!(p.payload, PendingArtPayload::Whole { .. }) { self.minimum_room } else { (0, 0) };
-                match self.renderer.begin_atlas_transfer_with_capacity(device, p.payload.source(), minimum, p.reserve) {
+                match self.renderer.begin_atlas_transfer_with_batch(device, p.payload.source(), minimum, p.reserve, budget) {
                     Ok(()) => {
                         p.started = true;
                         self.reserve = (0, 0);
@@ -2730,7 +2835,7 @@ impl PreparingArt {
             }
             p.frames += 1;
             self.frames += 1;
-            let progress = match self.renderer.advance_atlas_transfer(device, queue, p.payload.source(), ATLAS_PART) {
+            let progress = match self.renderer.advance_atlas_transfer(device, queue, p.payload.source(), budget) {
                 Ok(progress) => progress,
                 Err(AtlasTransferError::Invalidated) => {
                     self.renderer.cancel_atlas_transfer(queue);
@@ -2994,6 +3099,7 @@ impl App {
         self.input_revision = self.input_revision.wrapping_add(1);
         self.layout.apply_settings(&settings.layout);
         self.layout.effects_enabled = self.config.shaders.effect.is_some();
+        self.layout.effect_halo_ratio = self.config.shaders.effect_halo_ratio;
         self.layout.clean_map = settings.clean_map.clone();
         self.layout.focus_arrow = settings.accessibility.active_unit_arrow;
         self.layout.set_map_movement(settings.input.map_movement);
@@ -3567,6 +3673,10 @@ impl App {
             shaders: self.config.shaders,
             native_thread_init: self.config.native_thread_init, initial, base: self.whole_version, through: self.assets_version,
             size: (size.width.max(1), size.height.max(1)), profile: self.profile.is_some(), bitmap,
+            pipeline_cache_path: self.config.pipeline_cache_path.clone(),
+            initial_atlas_reserve: self.config.initial_atlas_reserve,
+            startup_transfer_budget: self.config.startup_transfer_budget,
+            shared_assets: self.assets.assets.clone(),
             wake_main: worker_wake(self.cursor_builds.wake.as_ref(), move || wake_window.request_redraw()),
         });
         let config = wgpu::SurfaceConfiguration {
@@ -3777,10 +3887,17 @@ impl App {
                         gpu.present_modes = present_modes;
                         gpu.ready = true;
                         gpu.reconfigured = true;
-                        gpu.window.set_visible(true);
+                        if base > 0 {
+                            gpu.window.set_visible(true);
+                        }
                     }
                     self.whole_version = base;
                     self.assets_version = through;
+                    if base > 0 {
+                        if let Some(gpu) = &self.gpu {
+                            gpu.window.set_visible(true);
+                        }
+                    }
                     self.assets.uploaded(base, through);
                     self.fps.timings.reset_from(self.next_frame_id);
                     self.configure_present();
@@ -3793,6 +3910,11 @@ impl App {
                     if let Some(profile) = &mut self.profile { profile.count("committed metadata snapshots", 1); }
                     self.whole_version = base;
                     self.assets_version = through;
+                    if base > 0 {
+                        if let Some(gpu) = &self.gpu {
+                            gpu.window.set_visible(true);
+                        }
+                    }
                     self.pending_cursor_art = Some((base, (*cursor_art).clone()));
                     self.assets.uploaded(base, through);
                     // The worker now owns these pixels. Keep metadata only
@@ -4031,15 +4153,18 @@ impl App {
         let scene = self.shown_scene.as_ref();
         let layout_compiled = future_layout.as_deref().unwrap_or(&self.compiled);
         let mut arranged = {
-            // (Its motion as of when it will show: `ShowClock`.)
-            let now = self.show_clock.next(std::time::Instant::now());
+            // (Its motion as of when it will show: `ShowClock`, kept monotonic
+            // across vsync/refresh-rate mode transitions.)
+            let raw_now = self.show_clock.next(std::time::Instant::now());
+            let now = self.drawn_at.map_or(raw_now, |at| at.max(raw_now));
             self.layout.show_period = self.show_clock.period;
             // (The lists' glides, by the same time.)
             self.list_scroll.follow(scene);
             let lists_moving = match self.drawn_at.replace(now) {
                 Some(at) => {
-                    self.layout.advance(now - at);
-                    self.list_scroll.advance((now - at).as_secs_f64())
+                    let dt = now.saturating_duration_since(at);
+                    self.layout.advance(dt);
+                    self.list_scroll.advance(dt.as_secs_f64())
                 }
                 None => false,
             };
@@ -4605,8 +4730,10 @@ impl ApplicationHandler for App {
         // (The trackpad's own momentum is the map's flick's to replace.)
         self.layout.scroll_momentum = self.input.scroll_momentum();
         if let Some(v) = self.input.take_flick() {
-            self.layout.flick(v);
-            if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
+            if !self.settings_preview.active() {
+                self.layout.flick(v);
+                if let Some(gpu) = &self.gpu { gpu.window.request_redraw(); }
+            }
         }
         for input in translated {
             let pointer = self.input.window_pointer();

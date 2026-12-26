@@ -20,7 +20,7 @@ too. `crates/tile-viewer/tests/generic_crates.rs` checks this.
 | `tile-viewer` | the window: arrangement, input, pointing aids, extension points |
 | `tile-game` | concepts of tile strategy games that are no single game's (see below) |
 | `viewer-settings` | the viewer's settings schema; `scene`, `menu` and `tile-viewer` depend on it, so it has to be generic |
-| `viewer-transport` | the authenticated local socket between driver and viewer; it carries `scene` bytes |
+| `viewer-transport` | the authenticated local socket transport carrying `scene` bytes |
 | `render-errors` | error counting and logging; `tile-render` depends on it |
 | `handoff` (was `civ3r-sync`) | lock-free hand-off primitives |
 | `gpu-text` | font outlines for GPU text |
@@ -30,7 +30,7 @@ too. `crates/tile-viewer/tests/generic_crates.rs` checks this.
 The Civilization III crates sit on top of them: `civ3-ui` on `menu` and
 `tile-game` (the interface, the viewer extensions, the screen roles),
 `civ3-bridge` and `civ3-sys` (the game side), `civ3-assets` (file formats),
-and the hosts `civ3r-viewer` and `civ3r-native`, which plug the Civ III
+and the in-process native host `civ3r-native`, which plugs the Civ III
 parts into the generic viewer (`civ3_ui::viewer`).
 
 ## The audit (October 2026)
