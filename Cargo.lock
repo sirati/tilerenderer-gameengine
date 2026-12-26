@@ -1716,12 +1716,12 @@ dependencies = [
 [[package]]
 name = "pointer-api"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 
 [[package]]
 name = "pointer-control"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "log",
  "pointer-api",
@@ -1736,7 +1736,7 @@ dependencies = [
 [[package]]
 name = "pointer-fallback"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "pointer-api",
  "winit",
@@ -1745,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "pointer-macos"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "log",
  "pointer-api",
@@ -1756,7 +1756,7 @@ dependencies = [
 [[package]]
 name = "pointer-wayland"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "log",
  "pointer-api",
@@ -1768,7 +1768,7 @@ dependencies = [
 [[package]]
 name = "pointer-windows"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "pointer-api",
  "pointer-fallback",
@@ -1779,7 +1779,7 @@ dependencies = [
 [[package]]
 name = "pointer-windows-ffi"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1787,7 +1787,7 @@ dependencies = [
 [[package]]
 name = "pointer-x11"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "log",
  "pointer-api",
@@ -3339,7 +3339,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "ahash",
  "android-activity",
@@ -3411,7 +3411,7 @@ dependencies = [
 [[package]]
 name = "wl-pointer"
 version = "0.1.0"
-source = "git+https://github.com/sirati/pointer-control-rs.git?rev=65a5de5bd9be081ddc58a2952ecadc4145e8f5c7#65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+source = "git+https://github.com/sirati/pointer-control-rs.git?rev=7224e99904df7df1a5c3e7992522c5311e2d9faf#7224e99904df7df1a5c3e7992522c5311e2d9faf"
 dependencies = [
  "log",
  "wayland-backend",

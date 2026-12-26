@@ -60,7 +60,7 @@ workspace = true
 
 [dependencies.pointer-control]
 git = "https://github.com/sirati/pointer-control-rs.git"
-rev = "65a5de5bd9be081ddc58a2952ecadc4145e8f5c7"
+rev = "7224e99904df7df1a5c3e7992522c5311e2d9faf"
 
 [dependencies.function-keys]
 path = "../function-keys"

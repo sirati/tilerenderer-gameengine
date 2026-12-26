@@ -29,6 +29,7 @@ pub(crate) struct Init {
     pub pipeline_cache_path: Option<std::path::PathBuf>,
     pub initial_atlas_reserve: (u32, u32),
     pub startup_transfer_budget: u64,
+    pub growth_transfer_budget: u64,
     pub shared_assets: Assets,
     pub wake_main: Arc<dyn Fn() + Send + Sync>,
 }
@@ -374,6 +375,7 @@ struct State {
     pipeline_cache_saved: bool,
     initial_atlas_reserve: (u32, u32),
     startup_transfer_budget: u64,
+    growth_transfer_budget: u64,
     presented: bool,
 }
 /// Cumulative application counters. Surface presentation is queued by the GPU
@@ -825,6 +827,7 @@ impl State {
             pipeline_cache_saved: false,
             initial_atlas_reserve: if init.base == 0 { init.initial_atlas_reserve } else { (0, 0) },
             startup_transfer_budget: init.startup_transfer_budget.max(ATLAS_PART),
+            growth_transfer_budget: init.growth_transfer_budget.max(ATLAS_PART),
             presented: false,
         })
     }
@@ -1181,7 +1184,13 @@ impl State {
                 return false;
             }
             let target = self.target;
-            let budget = if self.presented { ATLAS_PART } else { self.startup_transfer_budget };
+            let budget = if gpu.software {
+                ATLAS_PART
+            } else if self.presented {
+                self.growth_transfer_budget
+            } else {
+                self.startup_transfer_budget
+            };
             let ready = match preparing.advance_with_budget(
                 &gpu.device,
                 &gpu.queue,
@@ -1256,8 +1265,15 @@ impl State {
         }
         // Growth of the drawable whole keeps existing ids usable, so it
         // can continue using the renderer's single-candidate transfer path.
+        let budget = if gpu.software {
+            ATLAS_PART
+        } else if self.presented {
+            self.growth_transfer_budget
+        } else {
+            self.startup_transfer_budget
+        };
         if self.pending_art.is_none() {
-            if let Some((generation, growth)) = self.assets.take_growth(version) {
+            if let Some((generation, growth)) = self.assets.take_growth_coalesced(version, budget) {
                 let reserve = self.assets.take_reserve(version).unwrap_or_default();
                 self.pending_art = Some(PendingArt::new(
                     PendingArtPayload::Growth {
@@ -1277,7 +1293,6 @@ impl State {
         let Some(p) = self.pending_art.as_mut().filter(|p| !p.failed) else {
             return false;
         };
-        let budget = if self.presented { ATLAS_PART } else { self.startup_transfer_budget };
         if !p.started {
             match gpu
                 .renderer
@@ -1822,6 +1837,7 @@ mod tests {
             pipeline_cache_saved: false,
             initial_atlas_reserve: (0, 0),
             startup_transfer_budget: ATLAS_PART,
+            growth_transfer_budget: ATLAS_PART,
             presented: false,
         }
     }
@@ -1943,6 +1959,7 @@ mod tests {
                     pipeline_cache_saved: false,
                     initial_atlas_reserve: (0, 0),
                     startup_transfer_budget: ATLAS_PART,
+                    growth_transfer_budget: ATLAS_PART,
                     presented: false,
                 };
                 // Window notifications: only for frames actually presented

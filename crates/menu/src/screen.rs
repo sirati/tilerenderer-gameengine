@@ -115,6 +115,65 @@ impl Indices {
         format!("transparent = [{}]\nrgba = {{ {rgba} }}", list(&mut (0..=255u8).filter(|&i| !shaded(i))))
     }
 
+    fn options_table(&self) -> toml::Table {
+        let mut table = toml::Table::new();
+        if self.shade.is_empty() {
+            table.insert(
+                "transparent".into(),
+                toml::Value::Array(self.transparent.iter().map(|&i| toml::Value::Integer(i64::from(i))).collect()),
+            );
+            if let Some(p) = &self.palette_alpha {
+                let mut pa = toml::Table::new();
+                pa.insert("source".into(), toml::Value::String(p.source.clone()));
+                pa.insert("first".into(), toml::Value::Integer(i64::from(p.first)));
+                pa.insert("count".into(), toml::Value::Integer(i64::from(p.count)));
+                pa.insert(
+                    "skip".into(),
+                    toml::Value::Array(p.skip.iter().map(|&v| toml::Value::Integer(i64::from(v))).collect()),
+                );
+                table.insert("palette_alpha".into(), toml::Value::Table(pa));
+            }
+            if !self.index_changes.is_empty() {
+                let changes = self
+                    .index_changes
+                    .iter()
+                    .map(|c| {
+                        let mut ct = toml::Table::new();
+                        ct.insert(
+                            "rect".into(),
+                            toml::Value::Array(c.rect.iter().map(|&v| toml::Value::Integer(i64::from(v))).collect()),
+                        );
+                        ct.insert("from".into(), toml::Value::Integer(i64::from(c.from)));
+                        ct.insert("to".into(), toml::Value::Integer(i64::from(c.to)));
+                        toml::Value::Table(ct)
+                    })
+                    .collect();
+                table.insert("index_changes".into(), toml::Value::Array(changes));
+            }
+            return table;
+        }
+        let mut shaded = [false; 256];
+        let mut rgba = toml::Table::new();
+        for &(i, k) in &self.shade {
+            shaded[i as usize] = true;
+            rgba.insert(
+                i.to_string(),
+                toml::Value::Array(vec![
+                    toml::Value::Integer(i64::from(k)),
+                    toml::Value::Integer(0),
+                    toml::Value::Integer(0),
+                    toml::Value::Integer(255),
+                ]),
+            );
+        }
+        table.insert(
+            "transparent".into(),
+            toml::Value::Array((0..=255u8).filter(|&i| !shaded[i as usize]).map(|i| toml::Value::Integer(i64::from(i))).collect()),
+        );
+        table.insert("rgba".into(), toml::Value::Table(rgba));
+        table
+    }
+
     /// A short name of the rule, for sprite names.
     fn key(&self) -> String {
         let t: Vec<String> = self.transparent.iter().map(u8::to_string).collect();
@@ -516,6 +575,9 @@ impl ScreenArt {
             let options = if *keyed { keyed_options } else { opaque_options };
             let mut mask = mask.map(|(m, d)| mask_options(m, *d)).unwrap_or_default();
             if let Some(p) = palette {
+                if !mask.is_empty() && !mask.ends_with('\n') {
+                    mask.push('\n');
+                }
                 let _ = writeln!(mask, "palette = {}\npalette_range = [{}, {}]", toml_str(&p.image), p.first, p.count);
             }
             let _ = writeln!(out, "[images.screen_{i}{}]\nsource = {}\n{options}\n{mask}\n", if *keyed { "k" } else { "o" }, toml_str(source));
@@ -553,6 +615,182 @@ impl ScreenArt {
             let _ = writeln!(out, "[images.screen_indexed_{n}]\nsource = {}\n{}\n{palette}", toml_str(source), indices.options());
         }
         out
+    }
+
+    /// Populates `out` directly with the same images and sheets as
+    /// [`Self::description_with_backgrounds`], avoiding TOML formatting and
+    /// parsing overhead.
+    pub fn addition_with_backgrounds(
+        &self,
+        out: &mut render_desc::Addition,
+        keyed_options: &toml::Table,
+        opaque_options: &toml::Table,
+        mask_options: impl Fn(&str, (i32, i32)) -> toml::Table,
+        policy: impl Fn(&Region) -> Vec<[i32; 4]>,
+    ) {
+        type Key<'a> = (&'a str, bool, Option<&'a (String, (i32, i32))>, Option<&'a PaletteFrom>);
+        let images: BTreeSet<Key> = self
+            .regions
+            .iter()
+            .chain(self.resized_regions.iter().map(|(r, _, _)| r))
+            .map(|r| (r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref()))
+            .collect();
+        let index: std::collections::HashMap<Key, usize> = images.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        for (n, r) in self.regions.iter().enumerate() {
+            let image = format!(
+                "screen_{}{}",
+                index[&(r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())],
+                if r.keyed { "k" } else { "o" }
+            );
+            let [x, y, w, h] = r.rect;
+            let mut sheet = render_desc::SheetDesc {
+                image: image.clone(),
+                origin: [x as u32, y as u32],
+                cell: [w as u32, h as u32],
+                grid: Some([1, 1]),
+                group: Some(region_sprite(r).trim_end_matches("/0").to_owned()),
+                scaling: render_desc::SheetScaling::Keep,
+                ..Default::default()
+            };
+            match background(r, policy(r)) {
+                Background::None => {}
+                Background::Whole => sheet.sampling = render_desc::Sampling::UiBackground,
+                Background::Partial(rectangles) => {
+                    sheet.alpha_clear = Some(rectangles.clone());
+                    let bg_sheet = render_desc::SheetDesc {
+                        image,
+                        origin: [x as u32, y as u32],
+                        cell: [w as u32, h as u32],
+                        grid: Some([1, 1]),
+                        group: Some(background_sprite(r).trim_end_matches("/0").to_owned()),
+                        scaling: render_desc::SheetScaling::Keep,
+                        sampling: render_desc::Sampling::UiBackground,
+                        alpha_keep: Some(rectangles),
+                        ..Default::default()
+                    };
+                    out.sheets.insert(format!("screen_background_region_{n}"), bg_sheet);
+                }
+            }
+            out.sheets.insert(format!("screen_region_{n}"), sheet);
+        }
+        for (n, (r, (dw, dh), [sx, sy])) in self.resized_regions.iter().enumerate() {
+            let image = format!(
+                "screen_{}{}",
+                index[&(r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())],
+                if r.keyed { "k" } else { "o" }
+            );
+            let [x, y, w, h] = r.rect;
+            out.sheets.insert(
+                format!("screen_resized_region_{n}"),
+                render_desc::SheetDesc {
+                    image,
+                    origin: [x as u32, y as u32],
+                    cell: [w as u32, h as u32],
+                    grid: Some([1, 1]),
+                    resize: Some([*dw, *dh]),
+                    resize_step: Some([*sx, *sy]),
+                    group: Some(resized_region_sprite(r, (*dw, *dh), [*sx, *sy]).trim_end_matches("/0").to_owned()),
+                    scaling: render_desc::SheetScaling::Keep,
+                    ..Default::default()
+                },
+            );
+        }
+        for (i, (source, keyed, mask, palette)) in images.iter().enumerate() {
+            let mut options = if *keyed { keyed_options.clone() } else { opaque_options.clone() };
+            if let Some((m, d)) = mask {
+                for (k, v) in mask_options(m, *d) {
+                    options.insert(k, v);
+                }
+            }
+            if let Some(p) = palette {
+                options.insert("palette".into(), toml::Value::String(p.image.clone()));
+                options.insert(
+                    "palette_range".into(),
+                    toml::Value::Array(vec![
+                        toml::Value::Integer(i64::from(p.first)),
+                        toml::Value::Integer(i64::from(p.count)),
+                    ]),
+                );
+            }
+            out.images.insert(
+                format!("screen_{i}{}", if *keyed { "k" } else { "o" }),
+                render_desc::ImageDesc { source: (*source).to_owned(), options },
+            );
+        }
+        for (n, (name, (w, h))) in self.dynamic.iter().enumerate() {
+            let img_name = format!("screen_dynamic_{n}");
+            out.images.insert(
+                img_name.clone(),
+                render_desc::ImageDesc {
+                    source: format!("solid:0,0,0,255:{w}x{h}"),
+                    options: toml::Table::new(),
+                },
+            );
+            out.sheets.insert(
+                img_name.clone(),
+                render_desc::SheetDesc {
+                    image: img_name,
+                    cell: [*w, *h],
+                    grid: Some([1, 1]),
+                    group: Some(dynamic_sprite(name, (*w, *h)).trim_end_matches("/0").to_owned()),
+                    scaling: render_desc::SheetScaling::Keep,
+                    ..Default::default()
+                },
+            );
+        }
+        let indexed_images: BTreeSet<(&str, Option<&PaletteFrom>, &Indices)> =
+            self.indexed.iter().map(|(r, i)| (r.source.as_str(), r.palette.as_ref(), i)).collect();
+        let indexed_index: std::collections::HashMap<_, usize> =
+            indexed_images.iter().enumerate().map(|(n, k)| (*k, n)).collect();
+        for (n, (r, indices)) in self.indexed.iter().enumerate() {
+            let [x, y, w, h] = r.rect;
+            let mut sheet = render_desc::SheetDesc {
+                image: format!("screen_indexed_{}", indexed_index[&(r.source.as_str(), r.palette.as_ref(), indices)]),
+                origin: [x as u32, y as u32],
+                cell: [w as u32, h as u32],
+                grid: Some([1, 1]),
+                group: Some(indexed_sprite(r, indices).trim_end_matches("/0").to_owned()),
+                scaling: render_desc::SheetScaling::Keep,
+                ..Default::default()
+            };
+            if let Some(frame) = indices.frame {
+                sheet.frame = frame as usize;
+            }
+            if let Some(res) = indices.resize {
+                sheet.resize = Some([res.size.0, res.size.1]);
+                sheet.resize_step = Some(res.sample_step);
+                if indices.sample_offset != [0; 2] {
+                    sheet.resize_offset = indices.sample_offset;
+                }
+            }
+            out.sheets.insert(format!("screen_indexed_region_{n}"), sheet);
+        }
+        for (n, (source, palette, indices)) in indexed_images.iter().enumerate() {
+            let mut options = indices.options_table();
+            if let Some(p) = palette {
+                options.insert("palette".into(), toml::Value::String(p.image.clone()));
+                options.insert(
+                    "palette_range".into(),
+                    toml::Value::Array(vec![
+                        toml::Value::Integer(i64::from(p.first)),
+                        toml::Value::Integer(i64::from(p.count)),
+                    ]),
+                );
+            }
+            if indices.resize.is_some() {
+                options.insert("indexed".into(), toml::Value::Boolean(false));
+            }
+            if let Some(frame) = indices.frame {
+                options.insert(
+                    "frames".into(),
+                    toml::Value::Array(vec![toml::Value::Integer(i64::from(frame))]),
+                );
+            }
+            out.images.insert(
+                format!("screen_indexed_{n}"),
+                render_desc::ImageDesc { source: (*source).to_owned(), options },
+            );
+        }
     }
 }
 
@@ -967,6 +1205,64 @@ mod tests {
         assert_eq!(sprites.len(), 3);
         assert_eq!((sprites[1].x, sprites[1].y, sprites[1].clip), (3, 4, Some([0, 0, 10, 10])));
         assert!(sprites.iter().all(|s| s.screen));
+    }
+
+    #[test]
+    fn addition_with_backgrounds_matches_toml_description_bit_for_bit() {
+        let mut art = ScreenArt::default();
+        art.regions.insert(Region { source: "bg.pcx".into(), rect: [0, 0, 16, 12], keyed: false, mask: None, palette: None });
+        art.regions.insert(Region {
+            source: "btn.pcx".into(),
+            rect: [2, 3, 10, 8],
+            keyed: true,
+            mask: Some(("mask.pcx".into(), (-1, 2))),
+            palette: Some(PaletteFrom { image: "pal.pcx".into(), first: 16, count: 32 }),
+        });
+        art.resized_regions.insert((
+            Region { source: "icon.pcx".into(), rect: [0, 0, 12, 12], keyed: true, mask: None, palette: None },
+            (6, 6),
+            [131072, 131072],
+        ));
+        art.dynamic.insert(("minimap".into(), (12, 8)));
+        art.indexed.insert((
+            Region { source: "shade.pcx".into(), rect: [1, 1, 8, 8], keyed: true, mask: None, palette: None },
+            Indices { transparent: vec![255], shade: vec![(240, 8)], ..Default::default() },
+        ));
+        let policy = |r: &Region| if r.source == "bg.pcx" { vec![[0, 0, 8, 12]] } else { Vec::new() };
+        let toml_text = art.description_with_backgrounds(
+            "transparent = [254, 255]",
+            "transparent = []",
+            |m, (dx, dy)| format!("alpha_image = {}\nalpha_offset = [{dx}, {dy}]", toml_str(m)),
+            policy,
+        );
+        let keyed_opts: toml::Table = toml::from_str("transparent = [254, 255]").unwrap();
+        let opaque_opts: toml::Table = toml::from_str("transparent = []").unwrap();
+        let mut add = render_desc::Addition::default();
+        art.addition_with_backgrounds(
+            &mut add,
+            &keyed_opts,
+            &opaque_opts,
+            |m, (dx, dy)| {
+                let mut t = toml::Table::new();
+                t.insert("alpha_image".into(), toml::Value::String(m.to_owned()));
+                t.insert(
+                    "alpha_offset".into(),
+                    toml::Value::Array(vec![toml::Value::Integer(i64::from(dx)), toml::Value::Integer(i64::from(dy))]),
+                );
+                t
+            },
+            policy,
+        );
+        let base = render_desc::Description::parse("grid = { layout = \"orthogonal\", step = [1, 1] }").unwrap();
+        let (mut c1, mut g1) = base.compile_growing(&Plain, 256, true).unwrap();
+        let (mut c2, mut g2) = base.compile_growing(&Plain, 256, true).unwrap();
+        let gr1 = g1.grow(&c1, &toml_text, &Plain).unwrap();
+        let gr2 = g2.grow_addition_parallel(&c2, add, &Plain).unwrap();
+        c1.apply(&gr1);
+        c2.apply(&gr2);
+        assert_eq!(c1.sprite_names, c2.sprite_names);
+        assert_eq!(c1.atlas.sprites, c2.atlas.sprites);
+        assert_eq!(c1.atlas.pages, c2.atlas.pages);
     }
 }
 

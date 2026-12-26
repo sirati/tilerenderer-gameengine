@@ -1,6 +1,6 @@
 //! Cooperative cancellation between loads of a render description.
 
-use crate::{ImageLoader, IndexedFrame};
+use crate::{ImageLoader, IndexedFrame, SharedIndexedFrame};
 use tile_render::RgbaImage;
 
 /// The error returned when a cancelled compile next asks for a file.
@@ -48,6 +48,11 @@ impl<L: ImageLoader, F: Fn() -> bool> ImageLoader for StopWhen<L, F> {
     fn indexed(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<IndexedFrame>>, String> {
         self.check()?;
         self.inner.indexed(source, options)
+    }
+
+    fn indexed_shared(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<SharedIndexedFrame>>, String> {
+        self.check()?;
+        self.inner.indexed_shared(source, options)
     }
 
     fn indexed_palettes(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<Vec<[u8; 4]>>>, String> {

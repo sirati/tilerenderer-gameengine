@@ -101,15 +101,19 @@ pub struct ViewerConfig {
     /// on the GPU so early growths avoid texture-array resizes.
     pub initial_atlas_reserve: (u32, u32),
     /// Per-step upload budget in bytes used before the first frame is presented
-    /// (startup transfers); interactive background growths still use 4 MiB.
+    /// (startup transfers); software GPUs always clamp to 4 MiB.
     pub startup_transfer_budget: u64,
+    /// Per-step upload budget in bytes used for incremental atlas growths on
+    /// hardware GPUs after presentation begins (coalescing queued growths up
+    /// to this budget); software GPUs always clamp to 4 MiB.
+    pub growth_transfer_budget: u64,
     /// Behaviour plugged in by crates built on the viewer (`extension`).
     pub extensions: extension::Extensions,
 }
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { shaders: SHADERS, title: "tile-viewer".into(), application_icon: None, size: (1280, 960), fullscreen: false, clear: [0, 0, 0, 255], overhang: (0, 0, 0, 0), process_dpi_aware: true, native_thread_init: None, recording_dir: None, startup_ready_file: None, launcher_scale: None, settings_path: viewer_settings::Settings::default_path_for("tile-viewer", "TILE_VIEWER_SETTINGS"), default_settings: None, pipeline_cache_path: None, initial_atlas_reserve: (0, 0), startup_transfer_budget: 32 << 20, extensions: extension::Extensions::default() }
+        Self { shaders: SHADERS, title: "tile-viewer".into(), application_icon: None, size: (1280, 960), fullscreen: false, clear: [0, 0, 0, 255], overhang: (0, 0, 0, 0), process_dpi_aware: true, native_thread_init: None, recording_dir: None, startup_ready_file: None, launcher_scale: None, settings_path: viewer_settings::Settings::default_path_for("tile-viewer", "TILE_VIEWER_SETTINGS"), default_settings: None, pipeline_cache_path: None, initial_atlas_reserve: (0, 0), startup_transfer_budget: 48 << 20, growth_transfer_budget: 32 << 20, extensions: extension::Extensions::default() }
     }
 }
 
@@ -403,6 +407,37 @@ impl ArtInbox {
     fn take_growth(&mut self, generation: u64) -> Option<(u64, Arc<render_desc::Growth>)> {
         self.receive();
         if self.generation == generation { self.growths.pop_front() } else { None }
+    }
+
+    /// Takes the next queued growth for whole `generation`, coalescing
+    /// consecutive queued growths into one merged transfer up to `max_bytes`
+    /// (always taking at least one growth).
+    fn take_growth_coalesced(&mut self, generation: u64, max_bytes: u64) -> Option<(u64, Arc<render_desc::Growth>)> {
+        self.receive();
+        if self.generation != generation {
+            return None;
+        }
+        let (mut last_ver, first) = self.growths.pop_front()?;
+        let mut total_bytes = first.atlas.bytes();
+        if self.growths.is_empty() || total_bytes >= max_bytes {
+            return Some((last_ver, first));
+        }
+        let mut merged = (*first).clone();
+        let mut did_merge = false;
+        while let Some((_, next)) = self.growths.front() {
+            let nb = next.atlas.bytes();
+            if total_bytes.saturating_add(nb) > max_bytes {
+                break;
+            }
+            if !merged.try_merge(next) {
+                break;
+            }
+            let (ver, _) = self.growths.pop_front().expect("checked front");
+            last_ver = ver;
+            total_bytes = total_bytes.saturating_add(nb);
+            did_merge = true;
+        }
+        Some((last_ver, if did_merge { Arc::new(merged) } else { first }))
     }
 }
 
@@ -3676,6 +3711,7 @@ impl App {
             pipeline_cache_path: self.config.pipeline_cache_path.clone(),
             initial_atlas_reserve: self.config.initial_atlas_reserve,
             startup_transfer_budget: self.config.startup_transfer_budget,
+            growth_transfer_budget: self.config.growth_transfer_budget,
             shared_assets: self.assets.assets.clone(),
             wake_main: worker_wake(self.cursor_builds.wake.as_ref(), move || wake_window.request_redraw()),
         });
