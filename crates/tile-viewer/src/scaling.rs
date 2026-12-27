@@ -314,7 +314,7 @@ pub(crate) fn menu_bounds(scene: &Scene, screen: (u32, u32), rect_of: impl Fn(&F
     let rects: Vec<_> = scene.views.iter().filter(|v| v.view.interface_only && v.view.menu)
         .flat_map(|v| v.overlay.iter().filter_map(&rect_of)).collect();
     let bounds = content_bounds(&rects, screen);
-    let over_world = scene.views.iter().any(|v| !v.view.interface_only);
+    let over_world = scene.shape.cols > 0 && scene.shape.rows > 0 && scene.views.iter().any(|v| !v.view.interface_only);
     if over_world
         && scene.interface.screen.is_none()
         && scene.interface.screen_view.is_none()
@@ -4521,5 +4521,53 @@ mod tests {
             assert_eq!(f.cameras[right_id as usize].zoom, expected_frame);
             assert_eq!(f.cameras[center_id as usize].zoom, expected_frame);
         }
+    }
+
+    #[test]
+    fn worldless_title_with_dummy_game_view_is_not_treated_as_over_world() {
+        use scene::{SolidRect, View, ViewState, WorldShape};
+        const BAR: u32 = 0xFFFF_0100;
+        let screen = (1920u32, 1200u32);
+        let wide_title = [300, 300, 1320, 200];
+        let bar = [842, 588, 236, 24];
+        let solid = |[x, y, w, h]: [i32; 4]| FreeSprite {
+            x,
+            y,
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(SolidRect { width: w as u32, height: h as u32, rgba: [255; 4] }),
+            ..Default::default()
+        };
+        let scene = Scene {
+            views: vec![
+                ViewState { id: 0, view: View { interface_only: false, viewport: (0, 0), ..Default::default() }, overlay: vec![] },
+                ViewState { id: 255, view: View { interface_only: true, menu: true, ..Default::default() }, overlay: vec![solid(wide_title)] },
+                ViewState {
+                    id: BAR,
+                    view: View { interface_only: true, origin: (bar[0], bar[1]), viewport: (bar[2] as u32, bar[3] as u32), ..Default::default() },
+                    overlay: vec![solid(bar)],
+                },
+            ],
+            shape: WorldShape::default(),
+            interface: scene::Interface { loading_bar: Some(BAR), ..Default::default() },
+            screen_size: screen,
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+        let settings = Resolution { pixel_scale: 1, base_ui_scale: 2.0, frame_scale: 1.0, scale_menus: true, menu_scale_percent: 100.0, ..Default::default() };
+        let p = plan(screen, screen, &settings).for_scene(&scene, rect_of);
+        assert_eq!(p.menu_bounds, Some(wide_title), "worldless title menu must not be filtered as a stray world strip");
+
+        let mut l = layout::Layout::default();
+        l.driver_screen = Some(p.screen);
+        l.world_scale = p.world;
+        l.menu_scale = p.menu.zoom;
+        l.hud_scale = p.frame;
+        let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+        assert!(f.cameras.iter().all(|c| !c.cells));
+        let _ = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+        let menu_cam = f.cameras[f.view_cameras[1].expect("menu camera") as usize];
+        let bar_cam = f.cameras[f.view_cameras[2].expect("bar camera") as usize];
+        assert_eq!(bar_cam.zoom, menu_cam.zoom, "loading bar on worldless title follows menu scale");
     }
 }

@@ -196,7 +196,8 @@ pub fn anchor(compiled: &Compiled, scene: &scene::Scene, cameras: &[Camera], vie
     if let Some((r, n)) = shown(scene.interface.capture_hint).or_else(|| shown(scene.interface.roaming)) {
         return Anchor::Beside(r, n);
     }
-    match cameras.iter().position(|c| c.cells && !c.stacked).and_then(|i| camera_rect(cameras, i)) {
+    let has_world = scene.shape.cols > 0 && scene.shape.rows > 0;
+    match has_world.then(|| cameras.iter().position(|c| c.cells && !c.stacked).and_then(|i| camera_rect(cameras, i))).flatten() {
         Some((r, n)) => Anchor::Inside(r, n),
         None => Anchor::Window((window_scale.0.max(1), window_scale.1.max(1))),
     }
@@ -664,6 +665,7 @@ mod tests {
     #[test]
     fn with_a_screen_hiding_the_buttons_the_panel_is_at_the_worlds_top_left_else_the_windows() {
         let mut s = scene::Scene::default();
+        s.shape = scene::WorldShape { cols: 60, rows: 60, wrap_x: true, wrap_y: false };
         s.views = vec![view(258)];
         s.interface.screen_view = Some(258);
         // The site screen at the left, its world beside it at the right.
@@ -672,6 +674,10 @@ mod tests {
         let a = anchor(&empty(), &s, &[screen, world], &[Some(0)], (2, 1));
         assert_eq!(a, Anchor::Inside([1024, 0, 576, 768], (1, 1)));
         assert_eq!(place(a, (200, PANEL_HEIGHT), (1600, 768)), (1024 + MARGIN, MARGIN));
+        // A worldless scene falls through to Window even if a cells camera is present.
+        let mut worldless = s.clone();
+        worldless.shape = Default::default();
+        assert_eq!(anchor(&empty(), &worldless, &[screen, world], &[Some(0)], (2, 1)), Anchor::Window((2, 1)));
         // A screen over everything: the window's corner at plan.frame scale.
         let a = anchor(&empty(), &s, &[screen], &[Some(0)], (1, 1));
         assert_eq!(a, Anchor::Window((1, 1)));
@@ -704,6 +710,90 @@ mod tests {
             assert_eq!((icon_clip[2] - icon_clip[0], icon_clip[3] - icon_clip[1]), (expected_slot, expected_slot));
             let glyph = commands.iter().find_map(|s| s.text).unwrap();
             assert_eq!(glyph.em64, expected_px * 64);
+        }
+    }
+
+    #[test]
+    fn title_scene_with_dummy_game_view_clears_cells_and_uses_scaled_window_anchor() {
+        let c = with_font_and_hourglass();
+        let screen = (1920u32, 1200u32);
+        let solid = |[x, y, w, h]: [i32; 4]| scene::FreeSprite {
+            x,
+            y,
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(scene::SolidRect { width: w as u32, height: h as u32, rgba: [255; 4] }),
+            ..Default::default()
+        };
+        let rect_of = |s: &scene::FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+        let title = scene::Scene {
+            views: vec![
+                // Dummy world view emitted while on a worldless title screen.
+                scene::ViewState {
+                    id: 0,
+                    view: scene::View { interface_only: false, viewport: (0, 0), ..Default::default() },
+                    overlay: vec![],
+                },
+                // Menu view carrying the title artwork.
+                scene::ViewState {
+                    id: 255,
+                    view: scene::View { interface_only: true, menu: true, ..Default::default() },
+                    overlay: vec![solid([448, 216, 1024, 768])],
+                },
+            ],
+            shape: scene::WorldShape::default(),
+            screen_size: screen,
+            ..Default::default()
+        };
+        assert_eq!((title.shape.cols, title.shape.rows), (0, 0));
+
+        for (pixel_scale, base_ui_scale, frame_scale, expected_frame, expected_px, expected_slot, expected_margin) in [
+            (2u32, 2.0f32, 1.5f32, (3u32, 2u32), FONT_PX * 3 / 2, 48i32, MARGIN * 3 / 2),
+            (1u32, 2.0f32, 1.0f32, (2u32, 1u32), FONT_PX * 2, 64i32, MARGIN * 2),
+        ] {
+            let resolution = viewer_settings::Resolution { pixel_scale, base_ui_scale, frame_scale, ..Default::default() };
+            let plan = crate::scaling::plan(screen, screen, &resolution).for_scene(&title, rect_of);
+            assert_eq!(plan.frame, expected_frame);
+
+            let mut layout = crate::layout::Layout::default();
+            layout.driver_screen = Some(plan.screen);
+            layout.world_scale = plan.world;
+            layout.menu_scale = plan.menu.zoom;
+            layout.hud_scale = plan.frame;
+            let mut frame = layout.frame(&title, plan.canvas(), (0, 0, 0, 0), vec![], None);
+            assert!(
+                frame.cameras.iter().all(|cam| !cam.cells),
+                "worldless title frame must emit zero cells cameras: {:?}",
+                frame.cameras
+            );
+
+            let _arranged = crate::scaling::arrange(&plan, &title, &mut frame, rect_of);
+            assert!(
+                frame.cameras.iter().all(|cam| !cam.cells),
+                "arranged worldless title frame must keep zero cells cameras: {:?}",
+                frame.cameras
+            );
+
+            let a = anchor(&c, &title, &frame.cameras, &frame.view_cameras, plan.frame);
+            assert_eq!(a, Anchor::Window(plan.frame));
+            assert_eq!(scale(a), expected_frame);
+
+            let (badge_cameras, commands) = compose(&c, Responsiveness::Busy, a, plan.canvas(), 0.0, frame.cameras.len() as u32).unwrap();
+            let bounds = group_bounds(&commands);
+            assert_eq!((bounds[0], bounds[1]), (expected_margin, expected_margin));
+            assert_eq!(badge_cameras.len(), 2, "scaled badge uses main camera + dedicated scaled hourglass camera");
+            assert!(!badge_cameras[0].cells && !badge_cameras[1].cells);
+            assert_eq!(badge_cameras[1].zoom, expected_frame);
+            let icon_clip = badge_cameras[1].target_clip.unwrap();
+            assert_eq!((icon_clip[2] - icon_clip[0], icon_clip[3] - icon_clip[1]), (expected_slot, expected_slot));
+            let glyph = commands.iter().find_map(|s| s.text).unwrap();
+            assert_eq!(glyph.em64, expected_px * 64);
+
+            // Defense in depth: even with a stale cells camera, a worldless
+            // scene still falls through to Anchor::Window(plan.frame).
+            let mut stale_cameras = frame.cameras.clone();
+            stale_cameras[0].cells = true;
+            assert_eq!(anchor(&c, &title, &stale_cameras, &frame.view_cameras, plan.frame), Anchor::Window(plan.frame));
         }
     }
 }

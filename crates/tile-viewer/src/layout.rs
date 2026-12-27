@@ -3501,7 +3501,7 @@ impl Layout {
         let mut view_cameras = vec![None; base.len()];
         let cameras = order.iter().enumerate().map(|(camera, &view)| {
             view_cameras[view] = Some(camera as u32);
-            base[view]
+            Camera { cells: false, ..base[view] }
         }).collect();
         Frame { cameras, view_cameras, ..Default::default() }
     }
@@ -7223,7 +7223,12 @@ mod tests {
                         menu.interface.screen_role = name.map_or(Default::default(), crate::screen_role_for_test);
                         let saved = (l.split, l.magnifier, l.ui_in_pane);
                         let f = l.frame(&menu, (800, 600), (0, 0, 0, 0), vec![], BOUNDS);
-                        assert_eq!(f.cameras, crate::scene_cameras(&menu, (800, 600), (0, 0, 0, 0)));
+                        let expected: Vec<_> = crate::scene_cameras(&menu, (800, 600), (0, 0, 0, 0))
+                            .into_iter()
+                            .map(|c| Camera { cells: false, ..c })
+                            .collect();
+                        assert_eq!(f.cameras, expected);
+                        assert!(f.cameras.iter().all(|c| !c.cells));
                         assert_eq!(f.view_cameras, [Some(0), Some(1)]);
                         assert!(f.markers.is_empty() && f.copies.is_empty() && f.placed.is_empty());
                         assert_eq!(f.menu_region, None);
