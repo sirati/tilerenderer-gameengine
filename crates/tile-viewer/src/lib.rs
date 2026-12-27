@@ -769,16 +769,24 @@ pub fn scene_cells_changed(compiled: &Compiled, scene: &Scene, world: &mut TileW
     let s = scene.shape;
     let n = s.cols * s.rows;
     for &(layer, cell) in cells {
-        let (Some(l), Some(spec)) = (scene.layers.get(layer as usize), compiled.layers.get(layer as usize)) else { continue };
+        let (Some(l), Some(spec), Some(world_spec)) = (
+            scene.layers.get(layer as usize),
+            compiled.layers.get(layer as usize),
+            world.layers().get(layer as usize),
+        ) else {
+            continue;
+        };
         if cell >= n || cell as usize >= l.values.len() {
             continue;
         }
         let (id, col, row) = (tile_render::LayerId(layer as usize), cell % s.cols, cell / s.cols);
+        let has_phase = spec.per_cell_phase && world_spec.per_cell_phase;
+        let has_offset = spec.per_cell_offset && world_spec.per_cell_offset;
         world.set(id, col, row, l.values[cell as usize]);
-        if let (Some(p), true) = (&l.phases, spec.per_cell_phase) {
+        if let (Some(p), true) = (&l.phases, has_phase) {
             world.set_phase(id, col, row, p.get(cell as usize).copied().unwrap_or(0));
         }
-        if let (Some(o), true) = (&l.offsets, spec.per_cell_offset) {
+        if let (Some(o), true) = (&l.offsets, has_offset) {
             world.set_offset(id, col, row, o.get(cell as usize).copied().unwrap_or((0, 0)));
         }
     }
@@ -1960,10 +1968,82 @@ struct ArrangeMemo {
 type InterfaceCacheKey = (u64, u64, u64, u64, (u32, u32), bool);
 type InterfaceCacheVal = (Vec<[i32; 4]>, Option<[i32; 4]>, Option<[i32; 4]>);
 
-/// Syncs grown `sets`, `fonts`, and layer `lut` tables from `compiled` into an
-/// existing `TileWorld` in place without copying cell arrays. Returns `true`
-/// when any GPU world table changed and needs `set_world`.
-fn sync_world_tables(compiled: &Compiled, world: &mut TileWorld) -> bool {
+/// Result of syncing grown `sets`, `fonts`, and layer `lut` tables from
+/// `compiled` into an existing `TileWorld`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WorldTableSync {
+    /// Existing world tables already match `compiled`; no GPU `set_world` needed.
+    Unchanged,
+    /// Tables were updated in place without changing packed cell record strides;
+    /// GPU needs `set_world`.
+    UpdatedInPlace,
+    /// A structural table property changed (layer count, grid/color, non-LUT
+    /// `LayerSpec` fields, `value_bytes()`, `palette_shift()`, or a non-prefix
+    /// table edit). Existing packed cell/slot storage cannot be reused in place,
+    /// so the caller must rebuild `TileWorld` from the scene.
+    NeedsFullRebuild,
+}
+
+fn layer_spec_compatible_for_in_place_sync(old: &tile_render::LayerSpec, new: &tile_render::LayerSpec) -> bool {
+    let tile_render::LayerSpec {
+        name,
+        lut,
+        per_cell_phase,
+        per_cell_offset,
+        offset,
+        ticks_per_frame,
+        hidden,
+        pass,
+        descending,
+        cull_offset,
+        blend,
+        palette_bits,
+        index_bits,
+        category,
+    } = old;
+    *name == new.name
+        && *per_cell_phase == new.per_cell_phase
+        && *per_cell_offset == new.per_cell_offset
+        && *offset == new.offset
+        && *ticks_per_frame == new.ticks_per_frame
+        && *hidden == new.hidden
+        && *pass == new.pass
+        && *descending == new.descending
+        && *cull_offset == new.cull_offset
+        && *blend == new.blend
+        && *palette_bits == new.palette_bits
+        && *index_bits == new.index_bits
+        && *category == new.category
+        && old.value_bytes() == new.value_bytes()
+        && old.palette_shift() == new.palette_shift()
+        && new.lut.starts_with(lut)
+}
+
+/// Whether `world`'s existing packed cell and slot buffers stay structurally
+/// valid when its `sets`, `fonts`, and layer `lut`s are synced to `compiled`.
+fn world_tables_compatible(compiled: &Compiled, world: &TileWorld) -> bool {
+    world.grid.layout == compiled.layout
+        && world.grid.step == compiled.step
+        && world.color == compiled.color
+        && world.sets.is_prefix_of(&compiled.sets)
+        && compiled.fonts.len() >= world.fonts.len()
+        && world.fonts.iter().zip(&compiled.fonts).all(|(a, (_, b))| Arc::ptr_eq(a, b))
+        && world.layers().len() == compiled.layers.len()
+        && world
+            .layers()
+            .iter()
+            .zip(&compiled.layers)
+            .all(|(old, new)| layer_spec_compatible_for_in_place_sync(old, new))
+}
+
+/// Syncs grown `sets`, `fonts`, and same-width prefix-preserving layer `lut`
+/// tables from `compiled` into an existing `TileWorld` in place without
+/// copying cell arrays. Returns `WorldTableSync::NeedsFullRebuild` without
+/// mutating `world` whenever any structural field or record stride changed.
+fn sync_world_tables(compiled: &Compiled, world: &mut TileWorld) -> WorldTableSync {
+    if !world_tables_compatible(compiled, world) {
+        return WorldTableSync::NeedsFullRebuild;
+    }
     let mut changed = false;
     if !(world.sets.is_prefix_of(&compiled.sets) && compiled.sets.is_prefix_of(&world.sets)) {
         world.sets = compiled.sets.clone();
@@ -1975,15 +2055,25 @@ fn sync_world_tables(compiled: &Compiled, world: &mut TileWorld) -> bool {
         world.fonts = compiled.fonts.iter().map(|(_, f)| f.clone()).collect();
         changed = true;
     }
-    let layer_count = compiled.layers.len().min(world.layers().len());
-    for (i, spec) in compiled.layers.iter().enumerate().take(layer_count) {
+    for (i, spec) in compiled.layers.iter().enumerate() {
         let layer = world.layer_mut(tile_render::LayerId(i));
         if layer.lut != spec.lut {
             layer.lut = spec.lut.clone();
             changed = true;
         }
     }
-    changed
+    if changed {
+        WorldTableSync::UpdatedInPlace
+    } else {
+        WorldTableSync::Unchanged
+    }
+}
+
+struct WorldStep {
+    full: bool,
+    tables_changed: bool,
+    cells_changed: bool,
+    free_changed: bool,
 }
 
 struct App {
@@ -4254,21 +4344,7 @@ impl App {
                 }
                 render_worker::Event::GrowthCommitted { base, through, growth, preserves_prefix, cursor_art } => {
                     if base != self.whole_version || through <= self.assets_version { continue; }
-                    if let Some(compiled) = Arc::get_mut(&mut self.compiled) {
-                        compiled.apply(&growth);
-                    } else {
-                        let mut next = self.compiled.without_pixels();
-                        next.apply(&growth);
-                        self.compiled = Arc::new(next);
-                    }
-                    if let Some(profile) = &mut self.profile { profile.count("committed incremental growths", 1); }
-                    self.assets_version = through;
-                    if !preserves_prefix {
-                        self.world_needs_full_rebuild = true;
-                    }
-                    self.pending_cursor_art = Some((base, (*cursor_art).clone()));
-                    self.assets.uploaded(base, through);
-                    self.assets.growths.retain(|(version, _)| *version > through);
+                    self.apply_growth_committed(base, through, &growth, preserves_prefix, &cursor_art);
                 }
                 render_worker::Event::Presented { id, worker_prepare, .. } => self.commit_ui(id, worker_prepare),
                 render_worker::Event::Bitmap { id, width, height, pixels, worker_prepare, .. } => {
@@ -4321,6 +4397,119 @@ impl App {
                 }
             }
         }
+    }
+
+    fn apply_growth_committed(
+        &mut self,
+        base: u64,
+        through: u64,
+        growth: &render_desc::Growth,
+        preserves_prefix: bool,
+        cursor_art: &cursor::Art,
+    ) {
+        if let Some(compiled) = Arc::get_mut(&mut self.compiled) {
+            compiled.apply(growth);
+        } else {
+            let mut next = self.compiled.without_pixels();
+            next.apply(growth);
+            self.compiled = Arc::new(next);
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.count("committed incremental growths", 1);
+        }
+        self.assets_version = through;
+        if !preserves_prefix
+            || self.world.as_deref().is_some_and(|world| !world_tables_compatible(&self.compiled, world))
+        {
+            self.world_needs_full_rebuild = true;
+        }
+        self.pending_cursor_art = Some((base, cursor_art.clone()));
+        self.assets.uploaded(base, through);
+        self.assets.growths.retain(|(version, _)| *version > through);
+    }
+
+    fn update_world_for_scene(
+        &mut self,
+        scene: &Scene,
+        changes: &scene::Changes,
+        view_cameras: &[Option<u32>],
+        has_future_layout: bool,
+        t: &mut Instant,
+    ) -> WorldStep {
+        // Cells and free sprites have independent update paths. Local
+        // interaction looks replace only the free sprites they affect.
+        // Append-only prefix-preserving growths keep the existing TileWorld
+        // cells intact when record strides and layer structure stay unchanged,
+        // falling back to a full rebuild whenever any table widens or changes
+        // structure.
+        let views_moved = view_cameras != self.drawn_views.as_slice() || self.drawn_overlay != self.built_overlay;
+        let unmasking = self.world_had_prefix_mask
+            && (!has_future_layout || self.assets_version != self.world_assets_version);
+        let command_advanced_raw = self.world_command_version != scene.assets
+            || (scene.assets == 0 && self.world_assets_version != self.assets_version);
+        let table_incompatible = !self.world_needs_full_rebuild
+            && !changes.world
+            && !unmasking
+            && command_advanced_raw
+            && self
+                .world
+                .as_deref()
+                .is_some_and(|world| !world_tables_compatible(&self.compiled, world));
+        let full = self.world_needs_full_rebuild
+            || changes.world
+            || self.world.is_none()
+            || unmasking
+            || table_incompatible;
+        let command_advanced = !full && command_advanced_raw;
+        let mut tables_changed = false;
+        // (A view's own layers: slots the scene added, removed or changed.)
+        let slots_changed = !full && (changes.slots || !changes.slot_cells.is_empty());
+        let cells_changed = !full && (!changes.cells.is_empty() || slots_changed);
+        let free_changed = !full && (changes.sprites || changes.views || views_moved || command_advanced);
+        if full {
+            // Never clone an old pinned world merely to discard it here.
+            self.world = Some(Arc::new(scene_world_arranged(&self.compiled, scene, view_cameras, &self.drawn_overlay)));
+            mark(&mut self.profile, "world build", t);
+        } else if command_advanced || cells_changed || free_changed {
+            let world = Arc::make_mut(self.world.as_mut().expect("existing world"));
+            if command_advanced {
+                match sync_world_tables(&self.compiled, world) {
+                    WorldTableSync::Unchanged => {}
+                    WorldTableSync::UpdatedInPlace => tables_changed = true,
+                    WorldTableSync::NeedsFullRebuild => {
+                        unreachable!("table_incompatible checked above");
+                    }
+                }
+            }
+            if cells_changed {
+                scene_cells_changed(&self.compiled, scene, world, &changes.cells);
+                if changes.slots {
+                    scene_slots(&self.compiled, scene, world);
+                } else {
+                    scene_slot_cells_changed(&self.compiled, scene, world, &changes.slot_cells);
+                }
+                mark(&mut self.profile, "cells changed", t);
+            }
+            if free_changed {
+                world.free = scene_free_arranged(&self.compiled, scene, view_cameras, &self.drawn_overlay);
+                mark(&mut self.profile, "free sprites build", t);
+            }
+        }
+        self.world_needs_full_rebuild = false;
+        self.world_had_prefix_mask = has_future_layout;
+        if full || free_changed {
+            for (index, sprite) in Arc::make_mut(self.world.as_mut().expect("built above")).free.iter_mut().enumerate() {
+                sprite.clip = self.sprite_lifetimes.clip(index, sprite.clip);
+            }
+            self.base_free = self.world.as_ref().expect("built above").free.clone();
+            self.spans = overlay_spans_arranged(scene, view_cameras, &self.drawn_overlay);
+            self.built_overlay = self.drawn_overlay.clone();
+        }
+        if full || command_advanced {
+            self.world_assets_version = self.assets_version;
+        }
+        self.world_command_version = scene.assets;
+        WorldStep { full, tables_changed, cells_changed, free_changed }
     }
 
     fn report_latency(&mut self) {
@@ -4637,58 +4826,11 @@ impl App {
             }
             drawable
         });
-        let scene = render_scene.as_deref().unwrap_or(scene);
-        // Cells and free sprites have independent update paths. Local
-        // interaction looks replace only the free sprites they affect.
-        // Append-only prefix-preserving growths keep the existing TileWorld
-        // cells intact and only sync grown sets/fonts/LUTs when the scene
-        // advances to reference them.
-        let views_moved = arranged.view_cameras != self.drawn_views || self.drawn_overlay != self.built_overlay;
-        let unmasking = self.world_had_prefix_mask
-            && (future_layout.is_none() || self.assets_version != self.world_assets_version);
-        let full = self.world_needs_full_rebuild || changes.world || self.world.is_none() || unmasking;
-        let command_advanced = !full && self.world_command_version != scene.assets;
-        let mut tables_changed = false;
-        // (A view's own layers: slots the scene added, removed or changed.)
-        let slots_changed = !full && (changes.slots || !changes.slot_cells.is_empty());
-        let cells_changed = !full && (!changes.cells.is_empty() || slots_changed);
-        let free_changed = !full && (changes.sprites || changes.views || views_moved || command_advanced);
-        if full {
-            // Never clone an old pinned world merely to discard it here.
-            self.world = Some(Arc::new(scene_world_arranged(&self.compiled, scene, &arranged.view_cameras, &self.drawn_overlay)));
-            mark(&mut self.profile, "world build", &mut t);
-        } else if command_advanced || cells_changed || free_changed {
-            let world = Arc::make_mut(self.world.as_mut().expect("existing world"));
-            if command_advanced {
-                tables_changed = sync_world_tables(&self.compiled, world);
-            }
-            if cells_changed {
-                scene_cells_changed(&self.compiled, scene, world, &changes.cells);
-                if changes.slots {
-                    scene_slots(&self.compiled, scene, world);
-                } else {
-                    scene_slot_cells_changed(&self.compiled, scene, world, &changes.slot_cells);
-                }
-                mark(&mut self.profile, "cells changed", &mut t);
-            }
-            if free_changed {
-                world.free = scene_free_arranged(&self.compiled, scene, &arranged.view_cameras, &self.drawn_overlay);
-                mark(&mut self.profile, "free sprites build", &mut t);
-            }
-        }
-        self.world_needs_full_rebuild = false;
-        self.world_had_prefix_mask = future_layout.is_some();
-        if full || free_changed {
-            for (index, sprite) in Arc::make_mut(self.world.as_mut().expect("built above")).free.iter_mut().enumerate() {
-                sprite.clip = self.sprite_lifetimes.clip(index, sprite.clip);
-            }
-            self.base_free = self.world.as_ref().expect("built above").free.clone();
-            self.spans = overlay_spans_arranged(scene, &arranged.view_cameras, &self.drawn_overlay);
-            self.built_overlay = self.drawn_overlay.clone();
-        }
+        let scene_arc = render_scene.unwrap_or_else(|| self.shown_scene.clone());
+        let scene = scene_arc.as_ref();
+        let WorldStep { full, tables_changed, cells_changed, free_changed } =
+            self.update_world_for_scene(scene, &changes, &arranged.view_cameras, future_layout.is_some(), &mut t);
         let looks_metadata_changed = (full || scene.seq != self.drawn_seq) && looks::LookScene::refresh_shared(&mut self.look_scene, scene);
-        self.world_assets_version = self.assets_version;
-        self.world_command_version = scene.assets;
         if let Some(p) = &mut self.profile {
             p.count("cells changed", changes.cells.len());
         }
@@ -5840,10 +5982,509 @@ mod patch_and_growth_tests {
         assert!(preserves);
         assert_eq!(Arc::as_ptr(&compiled), ptr_before, "exclusively-owned Compiled must mutate in place");
         // Sync grown sets/LUT into existing TileWorld without rebuilding cells.
-        assert!(sync_world_tables(&compiled, &mut world));
-        assert!(!sync_world_tables(&compiled, &mut world), "second sync is a no-op");
+        assert_eq!(sync_world_tables(&compiled, &mut world), WorldTableSync::UpdatedInPlace);
+        assert_eq!(sync_world_tables(&compiled, &mut world), WorldTableSync::Unchanged, "second sync is a no-op");
         assert!(world.sets.is_prefix_of(&compiled.sets) && compiled.sets.is_prefix_of(&world.sets));
         assert_eq!(world.layers()[0].lut, compiled.layers[0].lut);
+    }
+
+    struct StripLoader;
+    impl render_desc::ImageLoader for StripLoader {
+        fn load(&self, source: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+            // Format: "strip:<count>:<r>,<g>,<b>" produces a `<count>*4 x 4` strip
+            // where cell `i` has distinct color `(r, g, b)` modulated by `i`.
+            let rest = source.strip_prefix("strip:").unwrap_or("1:200,40,40");
+            let mut parts = rest.split(':');
+            let count: u32 = parts.next().unwrap().parse().unwrap();
+            let rgb: Vec<u8> = parts.next().unwrap().split(',').map(|s| s.parse().unwrap()).collect();
+            let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+            Ok(vec![RgbaImage::from_fn(count * 4, 4, |x, _| {
+                let cell = (x / 4) as u8;
+                [r.wrapping_add(cell & 3), g, b, 255]
+            })])
+        }
+    }
+
+    #[test]
+    fn sync_world_tables_enforces_exact_value_bytes_palette_shift_and_structure() {
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [4, 4] }\n\
+             [images.a]\nsource = 'a'\n\
+             [sheets.base]\nimage = 'a'\ncell = [4, 4]\ngrid = [1, 1]\n\
+             [[layers]]\nname = 'units'\nsets = ['base/*']\nper_cell_phase = true\nper_cell_offset = true\n",
+        )
+        .unwrap();
+        let mut compiled = base_desc.compile(&SolidLoader, 64).unwrap().without_pixels();
+        let set = compiled.set("base/0").unwrap().0;
+
+        // 1-byte -> 1-byte boundary: 250 -> 255 -> 256 (0..=0x100 fits in 1 byte),
+        // then 256 -> 257 (0x101 widens value_bytes 1 -> 2 and record_bytes 6 -> 7).
+        compiled.layers[0].lut.resize(250, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 1);
+        let mut world = compiled.world(8, 4, false, false);
+        world.set(tile_render::LayerId(0), 7, 3, 249);
+        world.set_phase(tile_render::LayerId(0), 7, 3, 19);
+        world.set_offset(tile_render::LayerId(0), 7, 3, (-5, 11));
+        assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 32 * 6)));
+
+        compiled.layers[0].lut.resize(255, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 1);
+        assert_eq!(sync_world_tables(&compiled, &mut world), WorldTableSync::UpdatedInPlace);
+        assert_eq!(world.layers()[0].lut.len(), 255);
+
+        compiled.layers[0].lut.resize(256, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 1);
+        assert_eq!(sync_world_tables(&compiled, &mut world), WorldTableSync::UpdatedInPlace);
+        assert_eq!(world.layers()[0].lut.len(), 256);
+        world.set(tile_render::LayerId(0), 0, 0, 255);
+        assert_eq!(world.get(tile_render::LayerId(0), 0, 0), 255);
+
+        compiled.layers[0].lut.resize(257, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 2);
+        assert_eq!(sync_world_tables(&compiled, &mut world), WorldTableSync::NeedsFullRebuild);
+        // Must not mutate world in place when full rebuild is required.
+        assert_eq!(world.layers()[0].lut.len(), 256);
+        assert_eq!(world.layers()[0].value_bytes(), 1);
+        assert_eq!(world.get(tile_render::LayerId(0), 7, 3), 249);
+        assert_eq!(world.offset(tile_render::LayerId(0), 7, 3), (-5, 11));
+
+        // 2-byte -> 3-byte boundary: 65_535 -> 65_536 stays 2 bytes, 65_536 -> 65_537 widens to 3 bytes.
+        compiled.layers[0].lut.resize(65_535, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 2);
+        let mut wide = compiled.world(4, 2, false, false);
+        assert_eq!(wide.packed_record(0, tile_render::ALL_CELLS), Some((0, 8 * 7)));
+        compiled.layers[0].lut.resize(65_536, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 2);
+        assert_eq!(sync_world_tables(&compiled, &mut wide), WorldTableSync::UpdatedInPlace);
+        compiled.layers[0].lut.resize(65_537, set);
+        assert_eq!(compiled.layers[0].value_bytes(), 3);
+        assert_eq!(sync_world_tables(&compiled, &mut wide), WorldTableSync::NeedsFullRebuild);
+        assert_eq!(wide.layers()[0].lut.len(), 65_536);
+
+        // Palette-shift change without value_bytes widening (4 + 2 = 6 -> 5 + 2 = 7 bits, both 1 byte)
+        // and with value_bytes widening (4 + 4 = 8 -> 5 + 4 = 9 bits, 1 -> 2 bytes) must both rebuild.
+        for palette_bits in [2u32, 4u32] {
+            let mut c = base_desc.compile(&SolidLoader, 64).unwrap().without_pixels();
+            c.layers[0].palette_bits = palette_bits;
+            c.layers[0].index_bits = 0;
+            c.layers[0].lut.resize(16, set);
+            assert_eq!(c.layers[0].palette_shift(), 4);
+            assert_eq!(c.layers[0].value_bytes(), 1);
+            let mut w = c.world(2, 2, false, false);
+            c.layers[0].lut.resize(17, set);
+            assert_eq!(c.layers[0].palette_shift(), 5);
+            assert_eq!(sync_world_tables(&c, &mut w), WorldTableSync::NeedsFullRebuild);
+            assert_eq!(w.layers()[0].lut.len(), 16);
+        }
+
+        // Non-prefix LUT edit, non-LUT LayerSpec mutation, layer count, grid, color, sets, and fonts.
+        let mut c = base_desc.compile(&SolidLoader, 64).unwrap().without_pixels();
+        let mut w = c.world(2, 2, false, false);
+        let mut non_prefix = c.without_pixels();
+        non_prefix.layers[0].lut[1] = tile_render::SpriteSetId::EMPTY;
+        assert_eq!(sync_world_tables(&non_prefix, &mut w), WorldTableSync::NeedsFullRebuild);
+
+        let mut field_changed = c.without_pixels();
+        field_changed.layers[0].hidden = true;
+        assert_eq!(sync_world_tables(&field_changed, &mut w), WorldTableSync::NeedsFullRebuild);
+
+        let mut layer_added = c.without_pixels();
+        layer_added.layers.push(c.layers[0].clone());
+        assert_eq!(sync_world_tables(&layer_added, &mut w), WorldTableSync::NeedsFullRebuild);
+
+        let mut step_changed = c.without_pixels();
+        step_changed.step = (8, 8);
+        assert_eq!(sync_world_tables(&step_changed, &mut w), WorldTableSync::NeedsFullRebuild);
+
+        let mut color_changed = c.without_pixels();
+        color_changed.color = tile_render::ColorModel::Quantized { bits: 5 };
+        assert_eq!(sync_world_tables(&color_changed, &mut w), WorldTableSync::NeedsFullRebuild);
+
+        let mut sets_reset = c.without_pixels();
+        sets_reset.sets = tile_render::SpriteSets::default();
+        assert_eq!(sync_world_tables(&sets_reset, &mut w), WorldTableSync::NeedsFullRebuild);
+
+        let face_a = Arc::new(tile_render::gpu_text::Face::from_curves(1000, &[('A', Vec::new(), 600)]));
+        let face_b = Arc::new(tile_render::gpu_text::Face::from_curves(1000, &[('B', Vec::new(), 600)]));
+        c.fonts.push(("f".into(), face_a));
+        let mut w_font = c.world(2, 2, false, false);
+        let mut font_replaced = c.without_pixels();
+        font_replaced.fonts[0].1 = face_b;
+        assert_eq!(sync_world_tables(&font_replaced, &mut w_font), WorldTableSync::NeedsFullRebuild);
+    }
+
+    #[test]
+    fn growth_crossing_256_lut_entries_rebuilds_widened_world_and_preserves_cells_and_slots() {
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [4, 4] }\n\
+             [images.init]\nsource = 'strip:249:10,20,30'\n\
+             [sheets.init]\nimage = 'init'\ncell = [4, 4]\ngrid = [249, 1]\n\
+             [[layers]]\nname = 'units'\nsets = ['init/*', 'more/*', 'wide/*']\n\
+             per_cell_phase = true\nper_cell_offset = true\n",
+        )
+        .unwrap();
+        let (compiled_base, mut growing) = base_desc.compile_growing(&StripLoader, 2048, true).unwrap();
+        assert_eq!(compiled_base.layers[0].lut.len(), 250);
+        assert_eq!(compiled_base.layers[0].value_bytes(), 1);
+
+        let add_to_256 = "[images.more]\nsource = 'strip:6:40,50,60'\n\
+                          [sheets.more]\nimage = 'more'\ncell = [4, 4]\ngrid = [6, 1]\n";
+        let g_to_256 = growing.grow(&compiled_base, add_to_256, &StripLoader).unwrap();
+        let mut compiled_256 = compiled_base.without_pixels();
+        assert!(compiled_256.apply_with_prefix_check(&g_to_256));
+        assert_eq!(compiled_256.layers[0].lut.len(), 256);
+        assert_eq!(compiled_256.layers[0].value_bytes(), 1);
+
+        let add_to_300 = "[images.wide]\nsource = 'strip:44:70,80,90'\n\
+                          [sheets.wide]\nimage = 'wide'\ncell = [4, 4]\ngrid = [44, 1]\n";
+        let g_to_300 = growing.grow(&compiled_256, add_to_300, &StripLoader).unwrap();
+
+        let (_, display) = scene::connect();
+        let mut app = new_app(
+            ViewerConfig::default(),
+            Assets::new(Arc::new(compiled_base)),
+            display,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        app.whole_version = 1;
+        app.assets_version = 1;
+
+        let (cols, rows) = (129u32, 256u32);
+        let total = (cols * rows) as usize;
+        let high_cell = 28_505usize;
+        let (high_col, high_row) = ((high_cell as u32) % cols, (high_cell as u32) / cols);
+        let last_cell = total - 1;
+        let (last_col, last_row) = ((last_cell as u32) % cols, (last_cell as u32) / cols);
+
+        let mut values = vec![0u32; total];
+        let mut phases = vec![0u8; total];
+        let mut offsets = vec![(0i16, 0i16); total];
+        values[0] = 1;
+        phases[0] = 7;
+        offsets[0] = (3, -4);
+        values[1024] = 249;
+        phases[1024] = 55;
+        offsets[1024] = (-19, 23);
+        values[high_cell] = 200;
+        phases[high_cell] = 12;
+        offsets[high_cell] = (8, -9);
+        values[last_cell] = 150;
+        phases[last_cell] = 99;
+        offsets[last_cell] = (-30, 40);
+
+        let mut slot_values = vec![0u32; total];
+        slot_values[1024] = 123;
+        slot_values[high_cell] = 210;
+
+        let mut scene = Scene {
+            seq: 1,
+            assets: 1,
+            shape: scene::WorldShape { cols, rows, ..Default::default() },
+            layers: vec![scene::LayerCells { values, phases: Some(phases), offsets: Some(offsets) }],
+            slots: vec![scene::LayerSlot {
+                id: 7,
+                layer: 0,
+                cells: scene::LayerCells { values: slot_values, phases: None, offsets: None },
+            }],
+            bindings: vec![scene::Binding { id: 1, slots: vec![(0, 7)] }],
+            ..Default::default()
+        };
+
+        let mut t = Instant::now();
+        let initial = app.update_world_for_scene(&scene, &scene::Changes { world: true, ..Default::default() }, &[], false, &mut t);
+        assert!(initial.full);
+        {
+            let world = app.world.as_ref().unwrap();
+            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 198_144)));
+            assert_eq!(world.packed_record(0, high_cell as u32), Some((high_cell * 6, 6)));
+            assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 200);
+        }
+        let _ = take_world_dirty(app.world.as_mut().unwrap());
+
+        // Step A: grow 250 -> 256 (stays 1-byte value width, in-place sync without full rebuild).
+        app.apply_growth_committed(1, 2, &g_to_256.without_pixels(), true, &cursor::Art::default());
+        assert!(!app.world_needs_full_rebuild, "250 -> 256 stays 1-byte value width");
+        scene.seq = 2;
+        scene.assets = 2;
+        scene.layers[0].values[high_cell] = 255;
+        let step_256 = app.update_world_for_scene(
+            &scene,
+            &scene::Changes { cells: vec![(0, high_cell as u32)], ..Default::default() },
+            &[],
+            false,
+            &mut t,
+        );
+        assert!(!step_256.full && step_256.tables_changed && step_256.cells_changed);
+        {
+            let world = app.world.as_ref().unwrap();
+            assert_eq!(world.layers()[0].lut.len(), 256);
+            assert_eq!(world.layers()[0].value_bytes(), 1);
+            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 198_144)));
+            assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 255);
+        }
+        let _ = take_world_dirty(app.world.as_mut().unwrap());
+
+        // Step B: grow 256 -> 300 (crosses 256 -> 257, widens 1 -> 2 value bytes, 6 -> 7 record bytes).
+        let pinned_old = app.world.as_ref().unwrap().clone();
+        app.apply_growth_committed(1, 3, &g_to_300.without_pixels(), true, &cursor::Art::default());
+        assert!(app.world_needs_full_rebuild, "256 -> 300 widens record_bytes and must rebuild");
+        scene.seq = 3;
+        scene.assets = 3;
+        scene.layers[0].values[high_cell] = 256;
+        scene.layers[0].phases.as_mut().unwrap()[high_cell] = 77;
+        scene.layers[0].offsets.as_mut().unwrap()[high_cell] = (-12, 34);
+        scene.layers[0].values[last_cell] = 299;
+        scene.slots[0].cells.values[high_cell] = 280;
+        let step_300 = app.update_world_for_scene(
+            &scene,
+            &scene::Changes {
+                cells: vec![(0, high_cell as u32), (0, last_cell as u32)],
+                slot_cells: vec![(7, high_cell as u32)],
+                ..Default::default()
+            },
+            &[],
+            false,
+            &mut t,
+        );
+        assert!(step_300.full, "widening must fall back to full TileWorld rebuild");
+        // Pinned old world remained untouched (never cloned-to-discard or mutated).
+        assert_eq!(pinned_old.packed_record(0, tile_render::ALL_CELLS), Some((0, 198_144)));
+        assert_eq!(pinned_old.layers()[0].lut.len(), 256);
+        {
+            let world = app.world.as_ref().unwrap();
+            assert_eq!(world.layers()[0].lut.len(), 300);
+            assert_eq!(world.layers()[0].value_bytes(), 2);
+            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 231_168)));
+            assert_eq!(world.packed_record(0, high_cell as u32), Some((199_535, 7)));
+            assert_eq!(world.dirty(), &tile_render::Dirty::All);
+            // Untouched old cells kept exact values and offsets.
+            assert_eq!(world.get(tile_render::LayerId(0), 0, 0), 1);
+            assert_eq!(world.offset(tile_render::LayerId(0), 0, 0), (3, -4));
+            assert_eq!(world.get(tile_render::LayerId(0), 1024 % cols, 1024 / cols), 249);
+            assert_eq!(world.offset(tile_render::LayerId(0), 1024 % cols, 1024 / cols), (-19, 23));
+            // Newly updated widened cells and slot values match exactly.
+            assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 256);
+            assert_eq!(world.offset(tile_render::LayerId(0), high_col, high_row), (-12, 34));
+            assert_eq!(world.get(tile_render::LayerId(0), last_col, last_row), 299);
+            let slot_id = world.bound(1, tile_render::LayerId(0)).expect("slot bound");
+            assert_eq!(world.get_in(slot_id, 1024 % cols, 1024 / cols), 123);
+            assert_eq!(world.get_in(slot_id, high_col, high_row), 280);
+        }
+        let _ = take_world_dirty(app.world.as_mut().unwrap());
+
+        // Step C: subsequent incremental scene_cells_changed works at widened 7-byte stride.
+        scene.seq = 4;
+        scene.layers[0].values[high_cell] = 275;
+        scene.layers[0].values[0] = 42;
+        scene.slots[0].cells.values[high_cell] = 290;
+        let step_inc = app.update_world_for_scene(
+            &scene,
+            &scene::Changes {
+                cells: vec![(0, high_cell as u32), (0, 0)],
+                slot_cells: vec![(7, high_cell as u32)],
+                ..Default::default()
+            },
+            &[],
+            false,
+            &mut t,
+        );
+        assert!(!step_inc.full && !step_inc.tables_changed && step_inc.cells_changed);
+        let world = app.world.as_ref().unwrap();
+        assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 275);
+        assert_eq!(world.get(tile_render::LayerId(0), 0, 0), 42);
+        let slot_id = world.bound(1, tile_render::LayerId(0)).expect("slot bound");
+        assert_eq!(world.get_in(slot_id, high_col, high_row), 290);
+        assert!(matches!(world.dirty(), tile_render::Dirty::Records(records) if !records.is_empty()));
+
+        // Step D: defense-in-depth `table_incompatible` path when `world_needs_full_rebuild` is false
+        // and `compiled` widens before `scene.assets` advances (no rebuild flag pre-set).
+        let set0 = app.compiled.layers[0].lut[1];
+        let mut wider = app.compiled.without_pixels();
+        wider.layers[0].lut.resize(65_537, set0);
+        assert_eq!(wider.layers[0].value_bytes(), 3);
+        app.compiled = Arc::new(wider);
+        app.assets_version = 4;
+        assert!(!app.world_needs_full_rebuild);
+        scene.seq = 5;
+        scene.assets = 4;
+        let step_65k = app.update_world_for_scene(&scene, &scene::Changes::default(), &[], false, &mut t);
+        assert!(step_65k.full, "table_incompatible must trigger full rebuild even without pre-set flag");
+        let world = app.world.as_ref().unwrap();
+        assert_eq!(world.layers()[0].value_bytes(), 3);
+        assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, total * 8)));
+        assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 275);
+    }
+
+    #[test]
+    fn widening_growth_before_scene_assets_advance_rebuilds_once_without_duplicate_rebuild() {
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [4, 4] }\n\
+             [images.init]\nsource = 'strip:255:10,20,30'\n\
+             [sheets.init]\nimage = 'init'\ncell = [4, 4]\ngrid = [255, 1]\n\
+             [[layers]]\nname = 'units'\nsets = ['init/*', 'wide/*']\n\
+             per_cell_phase = true\nper_cell_offset = true\n",
+        )
+        .unwrap();
+        let (compiled_base, mut growing) = base_desc.compile_growing(&StripLoader, 2048, true).unwrap();
+        let add = "[images.wide]\nsource = 'strip:10:70,80,90'\n\
+                   [sheets.wide]\nimage = 'wide'\ncell = [4, 4]\ngrid = [10, 1]\n";
+        let g = growing.grow(&compiled_base, add, &StripLoader).unwrap();
+
+        let (_, display) = scene::connect();
+        let mut app = new_app(
+            ViewerConfig::default(),
+            Assets::new(Arc::new(compiled_base)),
+            display,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        app.whole_version = 1;
+        app.assets_version = 1;
+
+        let mut scene = Scene {
+            seq: 1,
+            assets: 1,
+            shape: scene::WorldShape { cols: 4, rows: 2, ..Default::default() },
+            layers: vec![scene::LayerCells {
+                values: vec![1, 2, 3, 255, 0, 0, 0, 0],
+                phases: Some(vec![0; 8]),
+                offsets: Some(vec![(0, 0); 8]),
+            }],
+            ..Default::default()
+        };
+        let mut t = Instant::now();
+        assert!(app.update_world_for_scene(&scene, &scene::Changes { world: true, ..Default::default() }, &[], false, &mut t).full);
+
+        // Growth widens 256 -> 266 while scene.assets is still 1.
+        app.apply_growth_committed(1, 2, &g.without_pixels(), true, &cursor::Art::default());
+        assert!(app.world_needs_full_rebuild);
+        let s1 = app.update_world_for_scene(&scene, &scene::Changes::default(), &[], false, &mut t);
+        assert!(s1.full);
+        assert_eq!(app.world.as_ref().unwrap().layers()[0].value_bytes(), 2);
+
+        // When scene.assets catches up to 2, world is already widened: no second rebuild or set_world.
+        scene.seq = 2;
+        scene.assets = 2;
+        scene.layers[0].values[7] = 265;
+        let s2 = app.update_world_for_scene(&scene, &scene::Changes { cells: vec![(0, 7)], ..Default::default() }, &[], false, &mut t);
+        assert!(!s2.full && !s2.tables_changed && s2.cells_changed);
+        assert_eq!(app.world.as_ref().unwrap().get(tile_render::LayerId(0), 3, 1), 265);
+    }
+
+    #[test]
+    fn gpu_renders_widened_lut_growth_and_subsequent_incremental_cell_updates() {
+        struct ColorStripLoader;
+        impl render_desc::ImageLoader for ColorStripLoader {
+            fn load(&self, source: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                match source {
+                    "base" => Ok(vec![RgbaImage::from_fn(255 * 4, 4, |x, _| {
+                        match x / 4 {
+                            0 => [220, 20, 20, 255],
+                            254 => [20, 220, 20, 255],
+                            _ => [80, 80, 80, 255],
+                        }
+                    })]),
+                    "grown" => Ok(vec![RgbaImage::from_fn(44 * 4, 4, |x, _| {
+                        match x / 4 {
+                            0 => [20, 60, 240, 255],
+                            43 => [240, 220, 20, 255],
+                            _ => [120, 40, 160, 255],
+                        }
+                    })]),
+                    other => Err(format!("unexpected source {other}")),
+                }
+            }
+        }
+
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [4, 4] }\n\
+             [images.base]\nsource = 'base'\n\
+             [sheets.base]\nimage = 'base'\ncell = [4, 4]\ngrid = [255, 1]\n\
+             [[layers]]\nname = 'units'\nsets = ['base/*', 'grown/*']\n\
+             per_cell_phase = true\nper_cell_offset = true\n",
+        )
+        .unwrap();
+        let (mut compiled, mut growing) = base_desc.compile_growing(&ColorStripLoader, 2048, true).unwrap();
+        assert_eq!(compiled.layers[0].lut.len(), 256);
+        assert_eq!(compiled.layers[0].value_bytes(), 1);
+        assert_eq!(compiled.value("units", "base/0"), Some(1));
+        assert_eq!(compiled.value("units", "base/254"), Some(255));
+
+        let gpu = tile_render::Headless::new().expect("GPU test requires an available adapter");
+        let mut renderer = TileRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, crate::SHADERS);
+        renderer.set_atlas(&gpu.device, &gpu.queue, &compiled.atlas);
+
+        let mut scene = Scene {
+            seq: 1,
+            assets: 1,
+            shape: scene::WorldShape { cols: 4, rows: 1, ..Default::default() },
+            layers: vec![scene::LayerCells {
+                values: vec![1, 255, 0, 0],
+                phases: Some(vec![0; 4]),
+                offsets: Some(vec![(0, 0); 4]),
+            }],
+            ..Default::default()
+        };
+        let mut world = scene_world(&compiled, &scene);
+        renderer.set_world(&gpu.device, &world);
+        let camera = Camera::new((16, 4));
+        let clear = [5, 7, 9, 255];
+        let before = gpu.render(&mut renderer, &camera, 0, clear);
+        assert_eq!(before.get(1, 1), [220, 20, 20, 255]);
+        assert_eq!(before.get(5, 1), [20, 220, 20, 255]);
+        assert_eq!(before.get(9, 1), clear);
+        assert_eq!(before.get(13, 1), clear);
+
+        // Grow LUT past 256 (256 -> 300), upload growth incrementally on GPU.
+        let add = "[images.grown]\nsource = 'grown'\n\
+                   [sheets.grown]\nimage = 'grown'\ncell = [4, 4]\ngrid = [44, 1]\n";
+        let growth = growing.grow(&compiled, add, &ColorStripLoader).unwrap();
+        let source = tile_render::renderer::AtlasTransferSource::Growth(&growth.atlas);
+        renderer.begin_atlas_transfer(&gpu.device, source, (0, 0)).unwrap();
+        loop {
+            let progress = renderer.advance_atlas_transfer(&gpu.device, &gpu.queue, source, 16 << 20).unwrap();
+            if progress.ready {
+                break;
+            }
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            renderer.poll_atlas_transfers(&gpu.device);
+        }
+        assert!(renderer.commit_atlas_transfer(&gpu.device, &gpu.queue));
+        assert!(compiled.apply_with_prefix_check(&growth));
+        assert_eq!(compiled.layers[0].lut.len(), 300);
+        assert_eq!(compiled.layers[0].value_bytes(), 2);
+        assert_eq!(compiled.value("units", "grown/0"), Some(256));
+        assert_eq!(compiled.value("units", "grown/43"), Some(299));
+
+        // In-place sync must refuse and require full rebuild.
+        assert_eq!(sync_world_tables(&compiled, &mut world), WorldTableSync::NeedsFullRebuild);
+
+        scene.seq = 2;
+        scene.assets = 2;
+        scene.layers[0].values[2] = 256;
+        scene.layers[0].values[3] = 299;
+        world = scene_world(&compiled, &scene);
+        renderer.set_world(&gpu.device, &world);
+        let _ = world.take_dirty();
+
+        let after_rebuild = gpu.render(&mut renderer, &camera, 0, clear);
+        assert_eq!(after_rebuild.get(1, 1), [220, 20, 20, 255]);
+        assert_eq!(after_rebuild.get(5, 1), [20, 220, 20, 255]);
+        assert_eq!(after_rebuild.get(9, 1), [20, 60, 240, 255]);
+        assert_eq!(after_rebuild.get(13, 1), [240, 220, 20, 255]);
+
+        // Incremental cell update after widening must update GPU buffers cleanly via update_cells.
+        scene.seq = 3;
+        scene.layers[0].values[0] = 299;
+        scene.layers[0].values[2] = 1;
+        scene_cells_changed(&compiled, &scene, &mut world, &[(0, 0), (0, 2)]);
+        let dirty = world.take_dirty();
+        renderer.update_cells(&gpu.device, &gpu.queue, &world, &dirty);
+
+        let after_inc = gpu.render(&mut renderer, &camera, 0, clear);
+        assert_eq!(after_inc.get(1, 1), [240, 220, 20, 255]);
+        assert_eq!(after_inc.get(5, 1), [20, 220, 20, 255]);
+        assert_eq!(after_inc.get(9, 1), [220, 20, 20, 255]);
+        assert_eq!(after_inc.get(13, 1), [240, 220, 20, 255]);
     }
 }
 
