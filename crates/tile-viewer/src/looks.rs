@@ -245,6 +245,19 @@ impl Feedback {
     /// with art: pressed shown as hover, hover as normal, of the same
     /// selection).
     pub fn replacements<'a>(&mut self, scene: &'a LookScene, now: f64) -> Vec<Replacement<'a>> {
+        self.replacements_with_local(scene, now, None)
+    }
+
+    /// Like [`Feedback::replacements`], additionally overriding pointer state
+    /// for any `scene::Looks` belonging to `local_view_state`'s viewer-local
+    /// view (such as the active queued popup's confirm button) without
+    /// touching driver pointer state.
+    pub fn replacements_with_local<'a>(
+        &mut self,
+        scene: &'a LookScene,
+        now: f64,
+        local_view_state: Option<(u32, PointerState)>,
+    ) -> Vec<Replacement<'a>> {
         // Selections the driver shows now, or that it did not take.
         self.predictions.retain(|p| {
             let shown = scene.looks.iter().find(|l| l.id == p.id).map(|l| l.shown.selected);
@@ -255,7 +268,13 @@ impl Feedback {
         let mut drawn = Vec::new();
         let mut wanted = Vec::new();
         for looks in &scene.looks {
-            let want = self.state(looks, under);
+            let want = if let Some((_, pointer)) =
+                local_view_state.filter(|&(view, _)| looks.views.iter().any(|v| v.view == view))
+            {
+                LookState { pointer, selected: looks.shown.selected }
+            } else {
+                self.state(looks, under)
+            };
             let before = self.wanted.iter().find(|w| w.id == looks.id && w.state == want).copied();
             let since = self.changed_at.min(now);
             let mut w = before.unwrap_or(Wanted { id: looks.id, state: want, since, drawn: false, caught_up: false, log_drawn: false, log_caught_up: false });
@@ -652,6 +671,27 @@ mod tests {
         // Different-length states across panels cannot be assigned safely.
         let r = [Replacement { view: 1, range: (1, 4), sprites: &sprites }];
         assert_eq!(splice(&base, &spans, &r, |s, c| (s.set, c)), base);
+    }
+
+    #[test]
+    fn local_view_state_drives_queued_popup_looks_without_touching_driver_pointer() {
+        let mut s = LookScene::default();
+        let states = vec![(NORMAL, vec![sprite(10)]), (HOVER, vec![sprite(11)]), (PRESSED, vec![sprite(12)])];
+        s.looks = vec![Looks {
+            id: 0xFFFF_FE00_0000_0001,
+            select: Select::None,
+            shown: NORMAL,
+            views: vec![ViewLooks { view: 0x1100, sprites: (2, 3), states }],
+        }];
+        let mut f = Feedback::default();
+        assert!(f.replacements_with_local(&s, 0.0, Some((0x1100, PointerState::Normal))).is_empty());
+        assert_eq!(sets(&f.replacements_with_local(&s, 0.01, Some((0x1100, PointerState::Hover)))), [(0x1100, (2, 3), vec![11])]);
+        assert_eq!(f.drawn(), [(0xFFFF_FE00_0000_0001, HOVER)]);
+        assert_eq!(sets(&f.replacements_with_local(&s, 0.02, Some((0x1100, PointerState::Pressed)))), [(0x1100, (2, 3), vec![12])]);
+        assert_eq!(f.drawn(), [(0xFFFF_FE00_0000_0001, PRESSED)]);
+        assert!(f.replacements_with_local(&s, 0.03, Some((0x1101, PointerState::Hover))).is_empty());
+        assert!(f.replacements_with_local(&s, 0.04, None).is_empty());
+        assert!(f.pointer.is_none(), "driver pointer stays untouched");
     }
 
 }

@@ -797,8 +797,8 @@ fn read_stamps(r: &mut BinReader<'_>) -> Option<Vec<FileStamp>> {
     Some(out)
 }
 
-fn write_prefix_strings(w: &mut BinWriter, list: &[String]) {
-    w.u32(list.len() as u32);
+fn write_prefix_strings<'a>(w: &mut BinWriter, len: usize, list: impl IntoIterator<Item = &'a str>) {
+    w.u32(len as u32);
     let mut prev: &[u8] = b"";
     for s in list {
         let b = s.as_bytes();
@@ -1019,35 +1019,42 @@ fn encode_metadata(compiled: &Compiled, growing: &Growing) -> Result<Vec<u8>, st
         w.u32(l.category);
     }
 
-    write_prefix_strings(&mut w, &compiled.sprite_names);
-    let val_total: usize = compiled.values.values().map(FastMap::len).sum();
+    write_prefix_strings(&mut w, compiled.sprite_names.len(), compiled.sprite_names.iter().map(String::as_str));
+    let val_entries: Vec<(&str, Vec<(&Arc<str>, &u32)>)> = compiled
+        .values
+        .iter()
+        .map(|(layer, map)| (layer.as_str(), map.iter()))
+        .collect();
+    let val_total: usize = val_entries.iter().map(|(_, entries)| entries.len()).sum();
     w.u32(val_total as u32);
-    for (layer, map) in &compiled.values {
-        for (set, &v) in map {
+    for (layer, entries) in &val_entries {
+        for &(set, v) in entries {
             w.str(layer);
             w.str(set);
-            w.u32(v);
+            w.u32(*v);
         }
     }
-    w.u32(compiled.names.len() as u32);
-    for (n, &(sp, id)) in &compiled.names {
+    let name_entries = compiled.names.iter();
+    w.u32(name_entries.len() as u32);
+    for (n, &(sp, id)) in name_entries {
         w.str(n);
         w.u32(sp.map_or(u32::MAX, |s| s.0));
         w.u32(id.raw());
     }
-    w.u32(compiled.set_blend.len() as u32);
-    for (id, &b) in &compiled.set_blend {
+    let blend_entries = compiled.set_blend.iter();
+    w.u32(blend_entries.len() as u32);
+    for (id, &b) in blend_entries {
         w.u32(id.raw());
         write_blend(&mut w, b);
     }
     write_font_sources(&mut w, &growing.font_sources);
     w.u32(compiled.palette_rows.len() as u32);
-    for (n, &r) in &compiled.palette_rows {
+    for (n, &r) in compiled.palette_rows.iter() {
         w.str(n);
         w.u32(r);
     }
     w.u32(compiled.unavailable.len() as u32);
-    for &id in &compiled.unavailable {
+    for &id in compiled.unavailable.iter() {
         w.u32(id);
     }
 
@@ -1322,13 +1329,13 @@ fn decode_metadata(bytes: &[u8], loader: &dyn ImageLoader) -> Option<(Compiled, 
         },
         sets,
         layers,
-        sprite_names,
-        values,
-        names,
-        set_blend,
+        sprite_names: crate::SpriteNames::from_vec(sprite_names),
+        values: Arc::new(values.into_iter().map(|(k, v)| (k, crate::LayeredMap::from_map(v))).collect()),
+        names: crate::LayeredMap::from_map(names),
+        set_blend: crate::LayeredMap::from_map(set_blend),
         fonts,
-        palette_rows,
-        unavailable,
+        palette_rows: Arc::new(palette_rows),
+        unavailable: Arc::new(unavailable),
     };
     let growing = Growing {
         pixels,
@@ -1740,9 +1747,9 @@ fn encode_growth_meta(growth: &Growth, delta: &GrowingDelta) -> Vec<u8> {
     w.0.extend_from_slice(bytemuck::cast_slice(&growth.atlas.sprites));
     w.u32_slice(&growth.atlas.palettes);
 
-    write_prefix_strings(&mut w, &growth.sprite_names);
+    write_prefix_strings(&mut w, growth.sprite_names.len(), growth.sprite_names.iter().map(String::as_str));
     let set_names: Vec<String> = growth.sets.iter().map(|(n, _, _)| n.clone()).collect();
-    write_prefix_strings(&mut w, &set_names);
+    write_prefix_strings(&mut w, set_names.len(), set_names.iter().map(String::as_str));
     for (_, frames, blend) in &growth.sets {
         w.u32(frames.len() as u32);
         for f in frames {
@@ -1753,7 +1760,7 @@ fn encode_growth_meta(growth: &Growth, delta: &GrowingDelta) -> Vec<u8> {
     w.u32(growth.layer_values.len() as u32);
     for (layer_idx, names) in &growth.layer_values {
         w.u32(*layer_idx as u32);
-        write_prefix_strings(&mut w, names);
+        write_prefix_strings(&mut w, names.len(), names.iter().map(String::as_str));
     }
     write_font_sources(&mut w, &delta.font_sources);
     w.u32(growth.named.len() as u32);

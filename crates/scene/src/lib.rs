@@ -1497,7 +1497,7 @@ pub fn connect() -> (Driver, Display) {
     let wake = Waker::default();
     (
         Driver { updates: updates_tx, input: input_rx, in_flight: in_flight.clone(), wake: wake.clone() },
-        Display { updates: updates_rx, input: input_tx, scene: Scene::default(), in_flight, new_settings: None, wake, changes: Changes { world: true, ..Default::default() }, changes_from_seq: 0, host: None, walks: Default::default(), last_move: Default::default(), closing: false },
+        Display { updates: updates_rx, input: input_tx, scene: Scene::default(), in_flight, new_settings: None, wake, changes: Changes { world: true, ..Default::default() }, changes_from_seq: 0, host: None, walks: Default::default(), walk_version: 0, last_move: Default::default(), closing: false },
     )
 }
 
@@ -1561,6 +1561,10 @@ impl Pusher {
 }
 
 impl Driver {
+    /// Maximum number of unconsumed batches allowed in flight before
+    /// [`Driver::busy`] signals backpressure.
+    pub const MAX_IN_FLIGHT: usize = 4;
+
     /// A sender for another thread (see [`Pusher`]).
     pub fn pusher(&self) -> Pusher {
         Pusher { updates: self.updates.clone(), in_flight: self.in_flight.clone(), wake: self.wake.clone() }
@@ -1578,11 +1582,17 @@ impl Driver {
         sent
     }
 
-    /// Whether the renderer has not taken everything sent yet: a driver may
-    /// hold back its next batch (folding it into a later one) rather than
-    /// queue up work for a slow renderer.
+    /// Number of update batches sent and not yet consumed by the renderer.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the renderer has reached the in-flight batch cap
+    /// ([`Self::MAX_IN_FLIGHT`]): a driver may hold back its next batch
+    /// (folding it into a later one) rather than queue up work for a slow
+    /// renderer.
     pub fn busy(&self) -> bool {
-        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+        self.in_flight() >= Self::MAX_IN_FLIGHT
     }
 
     /// Another sender to the same renderer.
@@ -1629,6 +1639,8 @@ pub struct Display {
     /// The walk each piece was told last (see [`Update::Walk`]), with when
     /// each of its tiles first arrived.
     walks: std::collections::HashMap<u32, (Walk, Vec<std::time::Instant>)>,
+    /// Incremented whenever any [`Update::Walk`] is received.
+    walk_version: u64,
     /// The last [`Input::MouseMove`] sent (see [`Display::last_pointer_move`]).
     last_move: std::sync::atomic::AtomicU64,
     /// The host said it is ending ([`Update::Close`]).
@@ -1737,8 +1749,9 @@ impl Display {
         }
     }
 
-    /// Applies a batch; whether it changed the scene (a batch of host
-    /// statuses alone does not: no new scene for the renderer to take).
+    /// Applies a batch; whether it requires a viewer redraw (a batch of host
+    /// statuses alone does not; [`Update::Walk`] wakes immediately without
+    /// advancing [`Scene::seq`]).
     fn apply(&mut self, batch: Vec<Update>) -> bool {
         let _ = self.in_flight.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
         // Once the host is ending, its world may be half freed: nothing of
@@ -1747,17 +1760,22 @@ impl Display {
             self.closing = true;
             return false;
         }
-        let (host, batch): (Vec<Update>, Vec<Update>) = batch.into_iter().partition(|u| matches!(u, Update::Host(_) | Update::Walk(_)));
+        let (sideband, batch): (Vec<Update>, Vec<Update>) = batch.into_iter().partition(|u| matches!(u, Update::Host(_) | Update::Walk(_)));
         let now = std::time::Instant::now();
-        for u in host {
+        let mut walk_changed = false;
+        for u in sideband {
             match u {
                 Update::Host(h) => self.host = Some((h, now)),
-                Update::Walk(w) => self.take_walk(w, now),
+                Update::Walk(w) => {
+                    self.take_walk(w, now);
+                    self.walk_version = self.walk_version.wrapping_add(1);
+                    walk_changed = true;
+                }
                 _ => {}
             }
         }
         if batch.is_empty() {
-            return false;
+            return walk_changed;
         }
         for u in batch {
             if let Update::Settings(s) = &u {
@@ -1768,6 +1786,11 @@ impl Display {
         }
         self.scene.seq += 1;
         true
+    }
+
+    /// Monotonic counter incremented on every received [`Update::Walk`].
+    pub fn walk_version(&self) -> u64 {
+        self.walk_version
     }
 
     /// The host's status last received and when it came (the renderer's
@@ -1936,22 +1959,46 @@ mod tests {
         let walk = |serial, tiles: Vec<WalkTile>| Walk { key: 7, serial, origin: (100, 50), tiles, planned: 2 };
         let before = std::time::Instant::now();
         driver.send(vec![Update::Walk(walk(1, vec![tile(10)]))]);
-        assert!(!display.receive(Duration::ZERO), "a walk alone is no new scene");
+        assert!(display.receive(Duration::ZERO), "a walk wakes the display immediately");
+        assert_eq!(display.scene().seq, 0, "a walk alone does not advance scene.seq");
+        assert_eq!(display.walk_version(), 1);
         let first = display.walk(7).unwrap().1[0];
         assert!(first >= before);
         std::thread::sleep(Duration::from_millis(2));
         driver.send(vec![Update::Walk(walk(1, vec![tile(10), tile(130)]))]);
-        display.receive(Duration::ZERO);
+        assert!(display.receive(Duration::ZERO));
+        assert_eq!(display.scene().seq, 0);
+        assert_eq!(display.walk_version(), 2);
         let (w, at) = display.walk(7).unwrap();
         assert_eq!((w.tiles.len(), at[0]), (2, first), "an earlier tile keeps its arrival");
         assert!(at[1] > first);
         // A new walk of the piece: its own arrivals.
         driver.send(vec![Update::Walk(walk(2, vec![tile(900)]))]);
-        display.receive(Duration::ZERO);
+        assert!(display.receive(Duration::ZERO));
         let (w, at) = display.walk(7).unwrap();
         assert_eq!((w.serial, at.len()), (2, 1));
         assert!(at[0] > first);
         assert!(display.walk(8).is_none());
+    }
+
+    #[test]
+    fn driver_allows_four_batches_in_flight_before_reporting_busy() {
+        let (driver, mut display) = connect();
+        assert_eq!(Driver::MAX_IN_FLIGHT, 4);
+        assert!(!driver.busy());
+        assert_eq!(driver.in_flight(), 0);
+        for i in 1..=3u32 {
+            assert!(driver.send(vec![Update::Tick(i)]));
+            assert_eq!(driver.in_flight(), i as usize);
+            assert!(!driver.busy(), "batch {i} of 4 must not trigger backpressure");
+        }
+        assert!(driver.send(vec![Update::Tick(4)]));
+        assert_eq!(driver.in_flight(), 4);
+        assert!(driver.busy(), "4 batches in flight triggers backpressure");
+        assert!(display.receive(Duration::ZERO));
+        assert_eq!(display.scene().tick, 4);
+        assert_eq!(driver.in_flight(), 0);
+        assert!(!driver.busy());
     }
 
     #[test]

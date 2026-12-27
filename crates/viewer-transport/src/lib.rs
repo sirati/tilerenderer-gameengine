@@ -52,6 +52,10 @@ pub enum Message {
     },
     Error(String),
     Quit,
+    /// Immediate out-of-band update batch (such as `scene::Update::Walk` or
+    /// `Update::Host`) that does not participate in `Scene` / `SceneTaken`
+    /// backpressure.
+    Push(Vec<u8>),
 }
 
 impl Message {
@@ -64,7 +68,7 @@ impl Message {
                 10 + token.len()
             }
             Self::Ready { .. } => 5,
-            Self::Assets(bytes) | Self::Input(bytes) => bytes.len().saturating_add(1),
+            Self::Assets(bytes) | Self::Input(bytes) | Self::Push(bytes) => bytes.len().saturating_add(1),
             Self::Scene { bytes, .. } => bytes.len().saturating_add(9),
             Self::SceneTaken(_) => 9,
             Self::Status { .. } => 17,
@@ -129,6 +133,10 @@ impl Message {
                 out.extend(message.as_bytes().iter().copied().take(16 * 1024));
             }
             Self::Quit => out.push(8),
+            Self::Push(bytes) => {
+                out.push(9);
+                out.extend(bytes);
+            }
         }
         if out.len() > MAX_FRAME {
             return Err(invalid("viewer frame exceeds 64 MiB"));
@@ -175,6 +183,7 @@ impl Message {
                 String::from_utf8(body.to_vec()).map_err(|_| invalid("invalid error text"))?,
             )),
             8 if body.is_empty() => Ok(Self::Quit),
+            9 => Ok(Self::Push(body.to_vec())),
             _ => Err(invalid(format!("invalid viewer message {tag}"))),
         }
     }
@@ -302,7 +311,10 @@ struct Shared {
     shutdown: TcpStream,
 }
 
-const MAX_OUTBOUND: usize = 8;
+const MAX_OUTBOUND: usize = 32;
+/// Outbound slots reserved for `Scene` / `Assets` so best-effort `Push` bursts
+/// never crowd out critical scene or art messages.
+const PUSH_RESERVE: usize = 2;
 
 impl Shared {
     fn fail(&self, error: impl ToString) {
@@ -516,6 +528,47 @@ impl Client {
         result
     }
 
+    fn try_enqueue_push(&self, message: Message) -> bool {
+        if self.shared.disconnected.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(size) = message.encoded_len() else {
+            return false;
+        };
+        let mut queued = self.shared.queued.load(Ordering::Acquire);
+        loop {
+            let Some(next) = queued.checked_add(size).filter(|&n| n <= MAX_QUEUED) else {
+                return false;
+            };
+            match self.shared.queued.compare_exchange_weak(
+                queued,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => queued = current,
+            }
+        }
+        let limit = MAX_OUTBOUND.saturating_sub(PUSH_RESERVE);
+        let room = self
+            .shared
+            .outbound
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            });
+        if room.is_err() {
+            self.shared.queued.fetch_sub(size, Ordering::AcqRel);
+            return false;
+        }
+        self.shared.outgoing.send(Outbound {
+            message,
+            bytes: size,
+        });
+        self.shared.wake_writer();
+        true
+    }
+
     pub fn max_texture(&self) -> Option<u32> {
         Some(self.max_texture)
     }
@@ -556,6 +609,21 @@ impl Client {
         let bytes = scene::wire::encode_updates(updates);
         let size = bytes.len();
         (self.enqueue(Message::Scene { serial, bytes }).is_ok(), size)
+    }
+
+    /// Sends an immediate out-of-band update batch (such as [`scene::Update::Walk`])
+    /// without waiting for [`Client::busy`] or `Message::SceneTaken`. Returns
+    /// `false` if disconnected or if the outbound push queue is transiently full
+    /// (never tearing down the session on push backpressure).
+    pub fn push(&self, updates: &[scene::Update]) -> bool {
+        if updates.is_empty() {
+            return !self.shared.disconnected.load(Ordering::Acquire);
+        }
+        if updates.len() > MAX_UPDATES {
+            return false;
+        }
+        let bytes = scene::wire::encode_updates(updates);
+        self.try_enqueue_push(Message::Push(bytes))
     }
 
     /// Rings `wake` whenever input arrives (the first one set stays).
@@ -629,6 +697,7 @@ mod tests {
             },
             Message::Error("failed art".into()),
             Message::Quit,
+            Message::Push(vec![9, 10, 11]),
         ];
         for message in messages {
             let mut bytes = Vec::new();
@@ -908,5 +977,63 @@ mod tests {
         assert_eq!(log.len(), MAX_LOG);
         assert!(log.last().unwrap().contains("stopped"));
         assert!(!log.iter().any(|l| l.starts_with("late")));
+    }
+
+    #[test]
+    fn push_delivers_walks_while_scene_is_in_flight_without_blocking_on_scene_taken() {
+        let (scene_rx_tx, scene_rx) = mpsc::channel();
+        let (push_rx_tx, push_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let walk = scene::Walk {
+            key: 42,
+            serial: 7,
+            origin: (128, 64),
+            tiles: vec![scene::WalkTile {
+                start_ms: 1000,
+                way: (64, 32),
+                ms: 100,
+            }],
+            planned: 2,
+        };
+        let expected_walk = walk.clone();
+        let (client, server) = pair(move |mut stream| {
+            let Message::Scene { serial, bytes } = read_message(&mut stream).unwrap() else {
+                panic!("expected Scene first");
+            };
+            assert_eq!(
+                decode_updates_bounded(&bytes).unwrap(),
+                vec![scene::Update::Tick(1)]
+            );
+            scene_rx_tx.send(()).unwrap();
+            // Do NOT send SceneTaken yet: client is busy, yet Push must still arrive!
+            let Message::Push(push_bytes) = read_message(&mut stream).unwrap() else {
+                panic!("expected Push while Scene is still unacknowledged");
+            };
+            assert_eq!(
+                decode_updates_bounded(&push_bytes).unwrap(),
+                vec![scene::Update::Walk(expected_walk)]
+            );
+            push_rx_tx.send(()).unwrap();
+            release.recv().unwrap();
+            write_message(&mut stream, &Message::SceneTaken(serial)).unwrap();
+            release.recv().unwrap();
+        });
+        assert!(client.publish(&[scene::Update::Tick(1)]).0);
+        scene_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(client.busy());
+        assert!(
+            client.push(&[scene::Update::Walk(walk)]),
+            "push must succeed while Scene is in flight"
+        );
+        push_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(client.busy(), "push must not clear Scene busy flag");
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while client.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
     }
 }

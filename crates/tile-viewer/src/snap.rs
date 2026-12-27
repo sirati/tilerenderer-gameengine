@@ -1530,6 +1530,17 @@ impl SnapInput {
                     layout.attractor_clicked(p);
                     log::debug!("snap: an attractor clicked: off, the mouse {} at {p:?}", if layout.captured() { "captured" } else { "free" });
                 }
+                // On the queued reports, the viewer's own: hover stays local,
+                // never leaking a MouseMove to the game behind the popup.
+                Action::Move(at) => {
+                    let p = (at.0.round() as i32, at.1.round() as i32);
+                    if layout.on_queued(p) {
+                        layout.set_queued_snap_pointer(Some(p));
+                    } else {
+                        layout.set_queued_snap_pointer(None);
+                        out.extend(to_input(Action::Move(at), layout));
+                    }
+                }
                 // On the queued reports, the viewer's own: the first is read.
                 Action::Button { button, down, at } if layout.queued_click(button, down, (at.0.round() as i32, at.1.round() as i32)).is_some_and(|inputs| { out.extend(inputs); true }) => {}
                 // A press on the menu outside the view the mouse is captured
@@ -1564,6 +1575,9 @@ impl SnapInput {
         let on = self.active();
         if on == layout.snapping() {
             return vec![];
+        }
+        if !on {
+            layout.set_queued_snap_pointer(None);
         }
         self.hide_pointer = Some(on);
         layout.set_snapping(on)
@@ -2068,6 +2082,7 @@ impl SnapInput {
         }
         (self.ctrl, self.alt, self.alt_entered, self.alt_sent, self.esc, self.shift) = (false, false, false, false, false, false);
         self.stepped_keys.clear();
+        layout.set_queued_snap_pointer(None);
         out.extend(self.sync(layout));
         out
     }

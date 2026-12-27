@@ -91,8 +91,8 @@ impl Walk {
         })
     }
 
-    /// The viewer's piece x at each frame from 50 ms before the walk to 1.5 s
-    /// after: (driver time, x).
+    /// The viewer's piece x at each frame evaluated through the compiled GPU
+    /// `MotionGroup`s via `tile_render_shared::motion::evaluate_motion`.
     fn played_by(&self, motions: &mut PieceMotions, base: Instant) -> Vec<(f64, f64)> {
         let at = |t: f64| base + Duration::from_secs_f64((t + VIEWER_AHEAD_MS) / 1000.0);
         let mut out = Vec::new();
@@ -100,10 +100,17 @@ impl Walk {
         while t < self.starts.last().unwrap() + 1500.0 {
             let published = self.rounds.iter().rev().find(|&&r| r <= t).copied().unwrap_or(f64::MIN);
             let anchor = self.anchor(published);
-            let scene = scene::Scene { sprites: vec![scene::FreeSprite::default()], motions: vec![scene::Motion { key: 7, sprites: (0, 1), cells: Vec::new(), anchor: (anchor as i32, 0) }], ..Default::default() };
+            let scene = scene::Scene {
+                sprites: vec![scene::FreeSprite::default()],
+                motions: vec![scene::Motion { key: 7, sprites: (0, 1), cells: Vec::new(), anchor: (anchor as i32, 0) }],
+                ..Default::default()
+            };
             let told = self.told(t, at);
-            let offsets = motions.positions(&scene, at(t), |_| told.as_ref().map(|(w, a)| (w, &a[..])));
-            out.push((t, anchor + f64::from(offsets[0].1.0)));
+            let now = at(t);
+            let groups = motions.compile(&scene, now, base, (0, 0), &[], |_| told.as_ref().map(|(w, a)| (w, &a[..])));
+            let host_time = now.saturating_duration_since(base);
+            let dx = groups.first().map_or(0, |g| g.schedule.evaluate_at(host_time).0);
+            out.push((t, anchor + f64::from(dx)));
             t += FRAME_MS;
         }
         out
@@ -243,6 +250,130 @@ fn a_walk_that_ends_early_stops_where_the_game_stopped() {
     }
 }
 
+/// Steady chained moves (A -> B -> C) maintain smooth velocity across tile
+/// boundaries without surging up to 1.3x SPRINT on every tile.
+#[test]
+fn steady_chained_moves_avoid_1_3x_tile_boundary_surge() {
+    let timing = Timing { work: (25.0, 25.0), publish: (60.0, 60.0), ms: 100.0, path: true, stops_after: None };
+    let w = walk_at(1000.0, 1, 6, 42, &timing);
+    let played = w.played();
+    check(&w, &played, "steady chained");
+    // Expected steady pace is 64 px / 125 ms * 16.67 ms = 8.53 px/frame.
+    // Old 1.3x sprint jumped to 13.87 px/frame (~14 px) at every tile boundary.
+    let max_step = played.windows(2).map(|p| p[1].1 - p[0].1).fold(0.0f64, f64::max);
+    assert!(max_step <= 11.5, "steady chained walk should stay smooth without 1.3x surge, max_step={max_step}");
+}
+
+/// Crossing the horizontal map wrap seam in either direction wraps
+/// `origin - anchor` modulo `world_period` instead of jumping by +/-world_width.
+#[test]
+fn crossing_horizontal_wrap_seam_slides_smoothly_and_settles_immediately() {
+    let world_period = (12_800, 0);
+    let base = Instant::now();
+    let at = |t_ms: f64| base + Duration::from_secs_f64((t_ms + VIEWER_AHEAD_MS) / 1000.0);
+
+    // Eastward seam crossing: origin x = 12768, moves +64 to wrapped anchor x = 32.
+    let walk_east = scene::Walk {
+        key: 7,
+        serial: 1,
+        origin: (12_768, 320),
+        tiles: vec![scene::WalkTile { start_ms: 1000, way: (64, 0), ms: 100 }],
+        planned: 0,
+    };
+    let arrived_east = [at(1001.0)];
+    let mut motions = PieceMotions::default();
+
+    // First frame arrives right after push (t = 1002 ms) so t0 = start_ms = 1000 ms,
+    // then mid-slide (t = 1050 ms) after Unit::move wrapped the scene anchor to x = 32.
+    let scene_wrapped = scene::Scene {
+        sprites: vec![scene::FreeSprite::default()],
+        motions: vec![scene::Motion { key: 7, sprites: (0, 1), cells: vec![(0, 0, 10)], anchor: (32, 320) }],
+        ..Default::default()
+    };
+    let _ = motions.compile(&scene_wrapped, at(1002.0), base, world_period, &[], |_| Some((&walk_east, &arrived_east[..])));
+    let mid = at(1050.0);
+    let groups = motions.compile(&scene_wrapped, mid, base, world_period, &[], |_| Some((&walk_east, &arrived_east[..])));
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].schedule.origin, (-64, 0), "wrapped origin delta must be -64, not +12736");
+    let mid_off = groups[0].schedule.evaluate_at(mid.saturating_duration_since(base));
+    assert!((-36..=-28).contains(&mid_off.0), "midpoint offset across seam should be near -32, got {mid_off:?}");
+    assert!(motions.has_active(mid, base));
+
+    // At t = 1105 ms (> 100 ms slide): wrapped endpoint matches anchor -> play settles & marks done immediately!
+    let end = at(1105.0);
+    let groups_end = motions.compile(&scene_wrapped, end, base, world_period, &[], |_| Some((&walk_east, &arrived_east[..])));
+    assert!(groups_end.is_empty(), "seam-crossing walk must settle immediately instead of stalling 2 seconds");
+    assert!(!motions.has_active(end, base));
+
+    // Westward seam crossing: origin x = 32, moves -64 to wrapped anchor x = 12768.
+    let walk_west = scene::Walk {
+        key: 8,
+        serial: 2,
+        origin: (32, 320),
+        tiles: vec![scene::WalkTile { start_ms: 2000, way: (-64, 0), ms: 100 }],
+        planned: 0,
+    };
+    let arrived_west = [at(2001.0)];
+    let scene_west = scene::Scene {
+        sprites: vec![scene::FreeSprite::default()],
+        motions: vec![scene::Motion { key: 8, sprites: (0, 1), cells: vec![], anchor: (12_768, 320) }],
+        ..Default::default()
+    };
+    let _ = motions.compile(&scene_west, at(2002.0), base, world_period, &[], |_| Some((&walk_west, &arrived_west[..])));
+    let mid_w = at(2050.0);
+    let groups_w = motions.compile(&scene_west, mid_w, base, world_period, &[], |_| Some((&walk_west, &arrived_west[..])));
+    assert_eq!(groups_w[0].schedule.origin, (64, 0), "wrapped origin delta must be +64, not -12736");
+    let mid_w_off = groups_w[0].schedule.evaluate_at(mid_w.saturating_duration_since(base));
+    assert!((28..=36).contains(&mid_w_off.0), "westward midpoint offset should be near +32, got {mid_w_off:?}");
+}
+
+/// Pure mid-tile interpolation frames emit identical MotionGroups (so no GPU
+/// upload or world mutation occurs) and attach cells, free sprites, and focus
+/// markers to the same MotionGroup.
+#[test]
+fn pure_motion_frames_keep_identical_groups_and_attach_cells_sprites_and_markers() {
+    let base = Instant::now();
+    let at = |t_ms: f64| base + Duration::from_secs_f64((t_ms + VIEWER_AHEAD_MS) / 1000.0);
+    let walk = scene::Walk {
+        key: 7,
+        serial: 1,
+        origin: (100, 80),
+        tiles: vec![scene::WalkTile { start_ms: 1000, way: (64, 32), ms: 100 }],
+        planned: 0,
+    };
+    let arrived = [at(1001.0)];
+    let scene = scene::Scene {
+        sprites: vec![scene::FreeSprite::default(); 4],
+        motions: vec![scene::Motion { key: 7, sprites: (1, 3), cells: vec![(2, 5, 6)], anchor: (100, 80) }],
+        focus_motion: Some(scene::FocusMotion { key: 7, from: (100, 80) }),
+        ..Default::default()
+    };
+    let mut motions = PieceMotions::default();
+    let g1 = motions.compile(&scene, at(1016.0), base, (0, 0), &[0, 1], |_| Some((&walk, &arrived[..]))).to_vec();
+    assert_eq!(g1.len(), 1);
+    assert_eq!(
+        g1[0].targets,
+        vec![
+            MotionTarget::FreeSprite { index: 1 },
+            MotionTarget::FreeSprite { index: 2 },
+            MotionTarget::Cell { layer: LayerId(2), slot: None, col: 5, row: 6 },
+            MotionTarget::MarkerSprite { index: 0 },
+            MotionTarget::MarkerSprite { index: 1 },
+        ]
+    );
+    // Subsequent frames during the same tile produce BIT-FOR-BIT IDENTICAL MotionGroups.
+    for t_ms in [1033.0, 1050.0, 1066.0, 1083.0] {
+        let g = motions.compile(&scene, at(t_ms), base, (0, 0), &[0, 1], |_| Some((&walk, &arrived[..])));
+        assert_eq!(g, g1.as_slice(), "mid-tile frame at {t_ms} ms must not mutate MotionGroups");
+        assert!(motions.has_active(at(t_ms), base));
+    }
+    let mid = at(1050.0).saturating_duration_since(base);
+    let moved = motions.moved_at(7, mid).unwrap();
+    assert!(moved.0 > 0 && moved.1 > 0);
+    assert_eq!(motions.focus_at(&scene, mid, 1), Some((100 + moved.0, 80 + moved.1)));
+    assert_eq!(motions.focus_at(&scene, mid, 2), Some((100 + moved.0 / 2, 80 + moved.1 / 2)));
+}
+
 /// The trace of one Mac walk, before and after (`--ignored --nocapture`):
 /// driver ms, the game's x, x played from each scene's arrival, x played
 /// from the pushed walk.
@@ -256,64 +387,4 @@ fn walk_trace() {
     for (b, a) in before.iter().zip(&after) {
         println!("{:.1},{:.1},{:.1},{:.1}", a.0, w.game(a.0), b.1, a.1);
     }
-}
-
-#[test]
-fn a_frame_moves_the_sprite_range_and_the_cells_from_where_the_scene_has_them() {
-    use tile_render::{Grid, LayerSpec, Layout, SpriteSets, TileWorld};
-    let mut scene = scene::Scene { sprites: vec![scene::FreeSprite { x: 10, y: 20, ..Default::default() }; 4], ..Default::default() };
-    scene.shape = scene::WorldShape { cols: 4, rows: 3, ..Default::default() };
-    scene.layers = vec![scene::LayerCells { values: vec![1; 12], phases: None, offsets: Some(vec![(0, 0); 12]) }];
-    scene.layers[0].offsets.as_mut().unwrap()[4 + 2] = (3, -7);
-    let mut world = TileWorld::new(Grid { cols: 4, rows: 3, layout: Layout::Staggered, wrap_x: false, wrap_y: false, step: (64, 32) }, SpriteSets::default());
-    let mut spec = LayerSpec::new("piece_body", vec![tile_render::SpriteSetId::EMPTY; 2]);
-    spec.per_cell_offset = true;
-    let layer = world.add_layer(spec);
-    world.free = scene.sprites.iter().map(|s| tile_render::PlacedSprite::new(tile_render::SpriteSetId::EMPTY, s.x, s.y)).collect();
-    let moves = Moves { sprites: vec![((2, 9), (5, -3))], cells: vec![((0, 2, 1), (32, 16)), ((7, 0, 0), (1, 1)), ((0, 9, 9), (1, 1))] };
-    apply(&mut world, &scene, &moves);
-    assert_eq!(world.free.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), vec![(10, 20), (10, 20), (15, 17), (15, 17)], "only the range, cut at the sprites");
-    assert_eq!(world.offset(layer, 2, 1), (35, 9), "the scene's offset plus the move");
-    assert_eq!(world.offset(layer, 1, 1), (0, 0));
-    apply(&mut world, &scene, &Moves { sprites: Vec::new(), cells: vec![((0, 2, 1), (0, 0))] });
-    assert_eq!(world.offset(layer, 2, 1), (3, -7), "back where the scene has it");
-}
-
-#[test]
-fn the_marker_over_a_walking_piece_goes_with_it() {
-    let w = walk_at(1000.0, 1, 2, 5, &MAC);
-    let base = Instant::now();
-    let at = |t: f64| base + Duration::from_secs_f64((t + VIEWER_AHEAD_MS) / 1000.0);
-    let mut m = PieceMotions::default();
-    let mut scene = scene::Scene { sprites: vec![scene::FreeSprite::default()], motions: vec![scene::Motion { key: 7, sprites: (0, 1), cells: Vec::new(), anchor: (0, 0) }], ..Default::default() };
-    scene.focus = Some((300, 200));
-    assert_eq!(m.focus_at(&scene, 1), Some((300, 200)), "no motion of its own: the focus");
-    scene.focus_motion = Some(scene::FocusMotion { key: 7, from: (100, 80) });
-    let told = w.told(1050.0, at);
-    let moved = m.positions(&scene, at(1050.0), |_| told.as_ref().map(|(w, a)| (w, &a[..])))[0].1;
-    assert!(moved.0 > 0);
-    assert_eq!(m.focus_at(&scene, 1), Some((100 + moved.0, 80)));
-    assert_eq!(m.focus_at(&scene, 2), Some((100 + moved.0 / 2, 80)), "in the pixels of a half-size world");
-}
-
-/// What a frame of a walk costs the viewer (`--ignored --nocapture`).
-#[test]
-#[ignore]
-fn motion_frame_bench() {
-    let w = walk_at(1000.0, 1, 8, 5, &MAC);
-    let base = Instant::now();
-    let at = |t: f64| base + Duration::from_secs_f64((t + VIEWER_AHEAD_MS) / 1000.0);
-    let mut scene = scene::Scene { motions: vec![scene::Motion { key: 7, sprites: (4000, 4012), cells: Vec::new(), anchor: (0, 0) }], ..Default::default() };
-    scene.sprites = vec![scene::FreeSprite::default(); 6000];
-    let mut free: Vec<_> = scene.sprites.iter().map(|s| tile_render::PlacedSprite::new(tile_render::SpriteSetId::EMPTY, s.x, s.y)).collect();
-    let told = w.told(5000.0, at);
-    let mut m = PieceMotions::default();
-    let n = 100_000u32;
-    let started = Instant::now();
-    for i in 0..n {
-        if let Some(offsets) = m.offsets(&scene, at(1000.0 + f64::from(i) * 0.01), false, |_| told.as_ref().map(|(w, a)| (w, &a[..]))) {
-            let _ = (&mut free, offsets);
-        }
-    }
-    eprintln!("{n} walk frames: {:?} each", started.elapsed() / n);
 }

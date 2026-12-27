@@ -1,24 +1,26 @@
-//! Pieces on their walks (`scene::Walk`), moved on the viewer's own clock at
-//! its frame rate.
+//! Pieces on their walks (`scene::Walk`), evaluated on the GPU by
+//! `tile_motion_cs` on the viewer's unified `ShowClock` timeline.
 //!
-//! The driver tells a piece's walk the moment each tile starts, straight to
-//! the viewer and not with its next scene: the tiles started so far (when,
-//! which way, how long at least) and how many more its path plans. The
-//! scene draws the piece as free sprites at an anchor (`scene::Motion`); the
-//! viewer moves them to where the walk has the piece now.
+//! The driver pushes each walk step the moment its tile starts (`Update::Walk`),
+//! independent of scene publishes. `PieceMotions` compiles active walks and
+//! `scene.motions` (plus any `scene.focus_motion` marker sprites) into
+//! [`tile_render::MotionGroup`] schedules uploaded via `TileRenderer::set_motions`
+//! only when walks, scenes, or focus markers change. Steady interpolation frames
+//! advance solely by updating `TileRenderer::set_host_time(show_now)` with zero
+//! CPU `TileWorld` cell or free-sprite mutations.
 //!
-//! A tile plays from when the game started it (on the driver's clock,
-//! mapped through the earliest arrival seen: never ahead of the game).
-//! Each tile ends when the next one starts if that is known, else, with
-//! more planned, after the time the walk's tiles have been taking (the game
-//! adds its own per-tile work to each 100 ms slide), and it eases in
-//! towards the tile's end rather than stop there if the next one is late.
-//! A known next start re-aims the tile from where it is, at most a little
-//! faster than the slide ([`SPRINT`]): never back, never a jump. The last
-//! tile (nothing more planned: a single step too) takes its slide's own
-//! length. A walk that ends early stops where the game stopped, easing in.
+//! Each tile plays from when the game started it (mapped onto the host clock
+//! through the earliest arrival seen so the piece is never ahead of the game).
+//! Chained moves finish smoothly near the walk's steady tile cadence rather than
+//! braking early and surging at `SPRINT`, escalating toward `SPRINT` only when
+//! a multi-tile backlog builds. Anchor deltas wrap by shortest period modulo
+//! `world_period` so pieces crossing horizontal or vertical map seams slide
+//! seamlessly without jumping or stalling.
+
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use tile_render::{LayerId, MotionCurve, MotionGroup, MotionSchedule, MotionSegment, MotionTarget};
 
 /// How much faster than its slide a tile may be played to catch up.
 pub(crate) const SPRINT: f64 = 1.3;
@@ -27,12 +29,15 @@ pub(crate) const SPRINT: f64 = 1.3;
 const SLIDE_PART: f64 = 8.0 / 9.0;
 /// A tile whose next start is not known yet is aimed at this much more
 /// than the walk's tiles have been taking.
-const SAFETY: f64 = 1.1;
+const SAFETY: f64 = 1.05;
 /// A walk's tile before any walk was seen: this many times its slide.
-const FIRST_TILE: f64 = 1.3;
-/// The part of a tile played evenly before easing in towards its end,
+const FIRST_TILE: f64 = 1.25;
+/// The part of an open tile played evenly before easing in towards its end,
 /// while the next tile's start is not known.
-const EVEN_PART: f64 = 0.8;
+const EVEN_PART: f64 = 0.85;
+/// Gentle catch-up multiplier relative to `typical` when only one next tile
+/// is waiting (smooth A -> B -> C continuity without 1.3x surge).
+const STEADY_FINISH_FACTOR: f64 = 0.92;
 /// How long a walk's last tile waits for a late next tile before it ends,
 /// in the walk's tiles.
 const GIVE_UP: f64 = 4.0;
@@ -41,9 +46,18 @@ const RECENT: usize = 64;
 /// A walk whose last tile began this long before (ms) is not begun.
 const STALE_MS: f64 = 1500.0;
 
-/// A tile's progress from `p0` at `t0` to 1 at `end` (driver ms): evenly,
-/// or, `open` (the next tile not known yet), evenly up to [`EVEN_PART`] of
-/// the way and then easing in, never quite there.
+/// Shortest signed displacement `delta` modulo `period` (0 = non-wrapping).
+pub(crate) fn wrap_delta(delta: i32, period: i32) -> i32 {
+    if period <= 0 {
+        return delta;
+    }
+    let d = delta.rem_euclid(period);
+    if d > period / 2 { d - period } else { d }
+}
+
+/// A tile's progress from `p0` at `t0` to 1 at `end` (driver ms): linear,
+/// or, `open` (the next tile not known yet), linear up to [`EVEN_PART`] and
+/// then exponential ease-in toward 1 without clamping early.
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct Seg {
     t0: f64,
@@ -58,13 +72,45 @@ impl Seg {
             return self.p0;
         }
         let x = if self.end > self.t0 { (t - self.t0) / (self.end - self.t0) } else { 1.0 };
-        let f = if !self.open || x <= EVEN_PART { x.min(1.0) } else { 1.0 - (1.0 - EVEN_PART) * (-(x - EVEN_PART) / (1.0 - EVEN_PART)).exp() };
+        let f = if !self.open || x <= EVEN_PART {
+            x.min(1.0)
+        } else {
+            let tail = 1.0 - EVEN_PART;
+            1.0 - tail * (-(x - EVEN_PART) / tail).exp()
+        };
         self.p0 + (1.0 - self.p0) * f
+    }
+
+    fn to_motion_segment(self, way: (i32, i32), clock_offset: f64) -> MotionSegment {
+        let mut start_host_ms = self.t0 + clock_offset;
+        let mut p0 = self.p0;
+        let mut dur_ms = (self.end - self.t0).max(0.0);
+        if start_host_ms < 0.0 {
+            p0 = self.at(-clock_offset);
+            dur_ms = (self.end + clock_offset).max(0.0);
+            start_host_ms = 0.0;
+        }
+        let start = Duration::from_secs_f64(start_host_ms / 1000.0);
+        let (start_ms, start_us) = MotionSegment::split_time(start);
+        let duration_us = (dur_ms * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32;
+        let curve = if self.open {
+            MotionCurve::OpenEaseIn { even_part: EVEN_PART as f32 }
+        } else {
+            MotionCurve::Linear
+        };
+        MotionSegment {
+            start_ms,
+            start_us,
+            duration_us,
+            curve,
+            p0: p0.clamp(0.0, 1.0) as f32,
+            delta: way,
+        }
     }
 }
 
 /// A piece's walk as the viewer plays it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Play {
     serial: u64,
     /// The tile played and its progress.
@@ -72,10 +118,13 @@ struct Play {
     seg: Seg,
     /// When tile `k`'s playing began (driver ms).
     tile_t0: f64,
-    /// What `seg` was aimed with: tile `k + 1` known, more planned.
-    aimed: (bool, bool),
+    /// What `seg` was aimed with: tile `k + 1` known, more planned, backlog >= 2.
+    aimed: (bool, bool, bool),
     /// How far along the walk it was shown last, in tiles (never back).
     along: f64,
+    /// Monotonically non-increasing host-minus-driver offset for this walk so
+    /// ring-buffer eviction never shifts an active GPU curve backwards.
+    clock_offset: f64,
     /// Played to its end, and since when (driver ms).
     finished: Option<f64>,
     /// No longer applied (the scene has the piece at its end, or long after).
@@ -84,7 +133,7 @@ struct Play {
 
 #[derive(Default)]
 pub(crate) struct PieceMotions {
-    /// Recent `arrival - start_ms` (viewer ms minus driver ms).
+    /// Recent `arrival_host_ms - start_ms` (host ms minus driver ms).
     samples: VecDeque<f64>,
     /// Recent times from one walk tile's start to the next's, by slide
     /// length (driver ms).
@@ -92,100 +141,140 @@ pub(crate) struct PieceMotions {
     plays: HashMap<u32, Play>,
     /// The tiles' arrivals counted into `samples`, per walk: (serial, count).
     counted: HashMap<u32, (u64, usize)>,
-    epoch: Option<Instant>,
-    /// The offset of each moving piece's sprites this frame, by key.
-    moved: HashMap<u32, (i32, i32)>,
-    /// The offsets applied last: (sprite range, offset).
-    applied: Vec<((u32, u32), (i32, i32))>,
-    /// The cells moved last: (layer, column, row), offset.
-    applied_cells: Vec<((u32, u32, u32), (i32, i32))>,
+    /// Compiled GPU motion groups from the latest `compile`.
+    groups: Vec<MotionGroup>,
+    /// Compiled GPU schedule per piece key (for focus visibility, motion trace, and tests).
+    schedules: HashMap<u32, MotionSchedule>,
 }
 
-/// A walk's point `along` tiles into it (world pixels, full size).
-fn point(walk: &scene::Walk, along: f64) -> (i32, i32) {
-    let (mut x, mut y) = (f64::from(walk.origin.0), f64::from(walk.origin.1));
-    for (k, tile) in walk.tiles.iter().enumerate() {
-        let p = (along - k as f64).clamp(0.0, 1.0);
-        x += f64::from(tile.way.0) * p;
-        y += f64::from(tile.way.1) * p;
+fn host_ms(at: Instant, host_epoch: Instant) -> f64 {
+    if at >= host_epoch {
+        at.duration_since(host_epoch).as_secs_f64() * 1000.0
+    } else {
+        -(host_epoch.duration_since(at).as_secs_f64() * 1000.0)
     }
-    (x.round() as i32, y.round() as i32)
+}
+
+/// Cumulative pixel position after completing tiles `0..count`.
+fn completed_position(walk: &scene::Walk, count: usize) -> (i32, i32) {
+    let (mut x, mut y) = walk.origin;
+    for tile in walk.tiles.iter().take(count) {
+        x = x.wrapping_add(tile.way.0);
+        y = y.wrapping_add(tile.way.1);
+    }
+    (x, y)
 }
 
 impl PieceMotions {
-    fn ms(&mut self, at: Instant) -> f64 {
-        let epoch = *self.epoch.get_or_insert(at);
-        if at >= epoch { at.duration_since(epoch).as_secs_f64() * 1000.0 } else { -(epoch.duration_since(at).as_secs_f64() * 1000.0) }
-    }
-
     /// The time a walk's tile of slide length `ms` has been taking.
     fn typical(&self, ms: u32) -> f64 {
         self.tile_ms.get(&ms).copied().unwrap_or(f64::from(ms) * FIRST_TILE)
     }
 
     /// Where tile `k` of `walk` ends, aimed at driver time `t` with the tile
-    /// at `p` (begun at `tile_t0`): (end, open).
+    /// at `p` (begun at `tile_t0`): `(end, open)`.
     fn aim(&self, walk: &scene::Walk, k: usize, tile_t0: f64, t: f64, p: f64) -> (f64, bool) {
         let tile = walk.tiles[k];
         let ms = f64::from(tile.ms);
         let soonest = (tile.start_ms as f64 + ms * SLIDE_PART).max(t + (1.0 - p) * ms / SPRINT);
         match walk.tiles.get(k + 1) {
-            Some(next) => ((next.start_ms as f64).max(soonest), false),
+            Some(next) => {
+                let backlog = walk.tiles.len() - 1 - k;
+                let finish_pace = if backlog >= 2 {
+                    ms / SPRINT
+                } else {
+                    let typ = self.typical(tile.ms);
+                    (typ * STEADY_FINISH_FACTOR).clamp(ms / SPRINT, typ)
+                };
+                let smooth_end = t + (1.0 - p) * finish_pace;
+                ((next.start_ms as f64).max(soonest).max(smooth_end), false)
+            }
             None if walk.planned > 0 => ((tile_t0 + self.typical(tile.ms) * SAFETY).max(soonest), true),
             None => ((tile_t0 + ms).max(soonest), false),
         }
     }
 
-    /// Plays the walk of `key` at driver time `t`: where it has the piece, if
-    /// it is still played.
-    fn play(&mut self, key: u32, walk: &scene::Walk, t: f64) -> Option<(i32, i32)> {
+    /// Advances the walk state of `key` at host time `now_ms` and global clock
+    /// offset `global_offset`, returning the active GPU [`MotionSchedule`] if
+    /// the piece is still driven by its walk.
+    fn advance_schedule(
+        &mut self,
+        key: u32,
+        walk: &scene::Walk,
+        now_ms: f64,
+        global_offset: f64,
+        anchor: (i32, i32),
+        world_period: (i32, i32),
+    ) -> Option<MotionSchedule> {
         if walk.tiles.is_empty() {
             return None;
         }
+        let clock_offset = self
+            .plays
+            .get(&key)
+            .filter(|p| p.serial == walk.serial)
+            .map_or(global_offset, |p| p.clock_offset.min(global_offset));
+        let t = now_ms - clock_offset;
+
         if self.plays.get(&key).is_none_or(|p| p.serial != walk.serial) {
-            // (A walk long over, met again when its piece is drawn to be
-            // moved again, is not played again.)
             let last = walk.tiles[walk.tiles.len() - 1];
             if t > last.start_ms as f64 + f64::from(last.ms) + STALE_MS {
                 return None;
             }
-            // From the game's start, or from now if the piece was not drawn
-            // to be moved before (its first tile then trails a little).
             let first = walk.tiles[0].start_ms as f64;
             let t0 = first.max(t - 17.0);
             let (end, open) = self.aim(walk, 0, t0, t0, 0.0);
-            let aimed = (walk.tiles.len() > 1, walk.planned > 0);
-            self.plays.insert(key, Play { serial: walk.serial, k: 0, seg: Seg { t0, p0: 0.0, end, open }, tile_t0: t0, aimed, along: 0.0, finished: None, done: false });
+            let aimed = (walk.tiles.len() > 1, walk.planned > 0, walk.tiles.len() > 2);
+            self.plays.insert(
+                key,
+                Play {
+                    serial: walk.serial,
+                    k: 0,
+                    seg: Seg { t0, p0: 0.0, end, open },
+                    tile_t0: t0,
+                    aimed,
+                    along: 0.0,
+                    clock_offset,
+                    finished: None,
+                    done: false,
+                },
+            );
         }
+
         let mut play = self.plays.remove(&key)?;
+        play.clock_offset = clock_offset;
         loop {
             let k = play.k;
-            let knows = (walk.tiles.len() > k + 1, walk.planned > 0);
+            let knows = (walk.tiles.len() > k + 1, walk.planned > 0, walk.tiles.len() > k + 2);
             if knows != play.aimed {
-                // The next tile started, or the plan changed: re-aimed from
-                // where the tile is now.
                 let now = t.max(play.seg.t0);
-                let p = play.seg.at(now);
+                let p = play.seg.at(now).max((play.along - k as f64).clamp(0.0, 1.0));
                 let (end, open) = self.aim(walk, k, play.tile_t0, now, p);
                 play.seg = Seg { t0: now, p0: p, end, open };
                 play.aimed = knows;
             }
             if !play.seg.open && t >= play.seg.end && walk.tiles.len() > k + 1 {
-                // On to the next tile, where this one ended (or when the
-                // game started it, if that is later).
                 let t0 = play.seg.end.max(walk.tiles[k + 1].start_ms as f64);
                 play.k += 1;
                 play.tile_t0 = t0;
-                play.aimed = (walk.tiles.len() > k + 2, walk.planned > 0);
-                let (end, open) = self.aim(walk, k + 1, t0, t0, 0.0);
+                play.aimed = (
+                    walk.tiles.len() > play.k + 1,
+                    walk.planned > 0,
+                    walk.tiles.len() > play.k + 2,
+                );
+                let (end, open) = self.aim(walk, play.k, t0, t0, 0.0);
                 play.seg = Seg { t0, p0: 0.0, end, open };
                 continue;
             }
             if play.seg.open && t > play.tile_t0 + GIVE_UP * self.typical(walk.tiles[k].ms) {
-                // The walk ended early: to the end of this tile, gently.
-                let p = play.seg.at(t);
-                play.seg = Seg { t0: t, p0: p, end: t + (1.0 - p) * f64::from(walk.tiles[k].ms), open: false };
-                play.aimed = (false, false);
+                let p = play.seg.at(t).max((play.along - k as f64).clamp(0.0, 1.0));
+                play.seg = Seg {
+                    t0: t,
+                    p0: p,
+                    end: t + (1.0 - p) * f64::from(walk.tiles[k].ms),
+                    open: false,
+                };
+                play.aimed = (false, false, false);
             }
             break;
         }
@@ -194,48 +283,77 @@ impl PieceMotions {
         if at_end && play.finished.is_none() {
             play.finished = Some(t);
         }
-        let shown = (!play.done).then(|| point(walk, play.along));
+        if let Some(f) = play.finished {
+            let final_pos = completed_position(walk, walk.tiles.len());
+            let end_delta = (
+                wrap_delta(final_pos.0.wrapping_sub(anchor.0), world_period.0),
+                wrap_delta(final_pos.1.wrapping_sub(anchor.1), world_period.1),
+            );
+            if end_delta == (0, 0) || t > f + 2000.0 {
+                play.done = true;
+            }
+        }
+
+        let schedule = (!play.done).then(|| {
+            let completed = completed_position(walk, play.k);
+            let origin = (
+                wrap_delta(completed.0.wrapping_sub(anchor.0), world_period.0),
+                wrap_delta(completed.1.wrapping_sub(anchor.1), world_period.1),
+            );
+            let mut segments = Vec::with_capacity(walk.tiles.len() - play.k);
+            segments.push(play.seg.to_motion_segment(walk.tiles[play.k].way, play.clock_offset));
+            // Chain any already-known subsequent tiles so the GPU evaluates across
+            // tile boundaries seamlessly even between CPU schedule refreshes.
+            let mut prev_end = play.seg.end;
+            let mut prev_open = play.seg.open;
+            for j in (play.k + 1)..walk.tiles.len() {
+                if prev_open {
+                    break;
+                }
+                let t0 = prev_end.max(walk.tiles[j].start_ms as f64);
+                let (end, open) = self.aim(walk, j, t0, t0, 0.0);
+                let seg = Seg { t0, p0: 0.0, end, open };
+                segments.push(seg.to_motion_segment(walk.tiles[j].way, play.clock_offset));
+                prev_end = end;
+                prev_open = open;
+            }
+            MotionSchedule { origin, segments }
+        });
+
         self.plays.insert(key, play);
-        shown
+        schedule
     }
 
-    /// What to apply for the scene's motions at `now`: per sprite range,
-    /// its offset, after the ranges moved last frame that no longer move,
-    /// at (0, 0) (back where the scene has them). `None` when that is what
-    /// was applied last and `rebuilt` (the world's sprites made again from
-    /// the scene's) is false. `walk` gives a piece's walk and when each of
-    /// its tiles arrived (`scene::Display::walk`).
-    pub(crate) fn offsets<'w>(&mut self, scene: &scene::Scene, now: Instant, rebuilt: bool, walk: impl Fn(u32) -> Option<(&'w scene::Walk, &'w [Instant])>) -> Option<Moves> {
-        let offsets = self.positions(scene, now, walk);
-        let cells: Vec<_> = scene.motions.iter().zip(&offsets).flat_map(|(m, &(_, by))| m.cells.iter().map(move |&c| (c, by))).collect();
-        if !rebuilt && offsets == self.applied && cells == self.applied_cells {
-            return None;
-        }
-        // (What moved last frame and no longer does goes back where the
-        // scene has it.)
-        let mut moves = Moves::default();
-        if !rebuilt {
-            moves.sprites.extend(self.applied.iter().filter(|(range, _)| !offsets.iter().any(|(r, _)| r == range)).map(|&(range, _)| (range, (0, 0))));
-        }
-        moves.cells.extend(self.applied_cells.iter().filter(|(c, _)| !cells.iter().any(|(d, _)| d == c)).map(|&(c, _)| (c, (0, 0))));
-        moves.sprites.extend_from_slice(&offsets);
-        moves.cells.extend_from_slice(&cells);
-        self.applied = offsets;
-        self.applied_cells = cells;
-        Some(moves)
-    }
-
-    /// The offset of each of the scene's motions at `now`.
-    pub(crate) fn positions<'w>(&mut self, scene: &scene::Scene, now: Instant, walk: impl Fn(u32) -> Option<(&'w scene::Walk, &'w [Instant])>) -> Vec<((u32, u32), (i32, i32))> {
-        let now_ms = self.ms(now);
-        // The clock: every tile's arrival, once.
+    /// Compiles active walks and `scene.motions` into GPU [`MotionGroup`]s on
+    /// the unified host clock (`now` relative to `host_epoch`).
+    ///
+    /// Calling this on steady mid-tile frames returns the identical `MotionGroup`
+    /// slice so the caller skips `TileRenderer::set_motions` and performs zero
+    /// CPU or GPU world mutations while `tile_motion_cs` animates the pieces.
+    pub(crate) fn compile<'w>(
+        &mut self,
+        scene: &scene::Scene,
+        now: Instant,
+        host_epoch: Instant,
+        world_period: (i32, i32),
+        focus_markers: &[usize],
+        walk: impl Fn(u32) -> Option<(&'w scene::Walk, &'w [Instant])>,
+    ) -> &[MotionGroup] {
+        // Count every newly arrived tile into the host-minus-driver clock offset.
         for m in &scene.motions {
             let Some((w, arrived)) = walk(m.key) else { continue };
             let counted = self.counted.get(&m.key).filter(|c| c.0 == w.serial).map_or(0, |c| c.1);
-            for (i, at) in arrived.iter().enumerate().skip(counted).take(w.tiles.len().saturating_sub(counted)) {
-                let at = self.ms(*at);
-                if self.samples.len() == RECENT { self.samples.pop_front(); }
-                self.samples.push_back(at - w.tiles[i].start_ms as f64);
+            for (i, at) in arrived
+                .iter()
+                .enumerate()
+                .skip(counted)
+                .take(w.tiles.len().saturating_sub(counted))
+            {
+                let at_ms = host_ms(*at, host_epoch);
+                if self.samples.len() == RECENT {
+                    self.samples.pop_front();
+                }
+                self.samples.push_back(at_ms - w.tiles[i].start_ms as f64);
                 if i > 0 {
                     let gap = (w.tiles[i].start_ms - w.tiles[i - 1].start_ms) as f64;
                     let seen = self.tile_ms.entry(w.tiles[i].ms).or_insert(gap);
@@ -244,94 +362,79 @@ impl PieceMotions {
             }
             self.counted.insert(m.key, (w.serial, arrived.len().min(w.tiles.len())));
         }
-        let Some(offset) = self.samples.iter().copied().reduce(f64::min) else {
-            self.moved.clear();
-            return scene.motions.iter().map(|m| (m.sprites, (0, 0))).collect();
+
+        self.groups.clear();
+        self.schedules.clear();
+
+        let Some(global_offset) = self.samples.iter().copied().reduce(f64::min) else {
+            return &self.groups;
         };
-        let t = now_ms - offset;
+        let now_ms = host_ms(now, host_epoch);
         self.plays.retain(|key, _| scene.motions.iter().any(|m| m.key == *key));
-        self.moved.clear();
+
         let n = scene.sprites.len() as u32;
-        let mut out = Vec::with_capacity(scene.motions.len());
         for m in &scene.motions {
-            let range = (m.sprites.0.min(n), m.sprites.1.min(n));
-            let at = walk(m.key).and_then(|(w, _)| self.play(m.key, w, t));
-            let offset = match at {
-                Some(p) => {
-                    let play = self.plays.get_mut(&m.key).expect("played above");
-                    // Over once the scene has the piece where the walk ended
-                    // (or a while after: it moved on by other means).
-                    if play.finished.is_some_and(|f| p == m.anchor || t > f + 2000.0) {
-                        play.done = true;
-                    }
-                    (p.0 - m.anchor.0, p.1 - m.anchor.1)
-                }
-                None => (0, 0),
+            let Some((w, _)) = walk(m.key) else { continue };
+            let Some(schedule) =
+                self.advance_schedule(m.key, w, now_ms, global_offset, m.anchor, world_period)
+            else {
+                continue;
             };
-            if offset != (0, 0) {
-                self.moved.insert(m.key, offset);
+            let range = (m.sprites.0.min(n), m.sprites.1.min(n));
+            let focus_match = scene.focus_motion.is_some_and(|fm| fm.key != 0 && fm.key == m.key);
+            let mut targets = Vec::with_capacity(
+                (range.1 - range.0) as usize
+                    + m.cells.len()
+                    + if focus_match { focus_markers.len() } else { 0 },
+            );
+            for i in range.0..range.1 {
+                targets.push(MotionTarget::FreeSprite { index: i as usize });
             }
-            out.push((range, offset));
+            for &(layer, col, row) in &m.cells {
+                targets.push(MotionTarget::Cell {
+                    layer: LayerId(layer as usize),
+                    slot: None,
+                    col,
+                    row,
+                });
+            }
+            if focus_match {
+                for &index in focus_markers {
+                    targets.push(MotionTarget::MarkerSprite { index });
+                }
+            }
+            self.schedules.insert(m.key, schedule.clone());
+            if !targets.is_empty() {
+                self.groups.push(MotionGroup { schedule, targets });
+            }
         }
-        out
+        &self.groups
     }
 
-    /// The offset piece `key`'s sprites were moved by this frame, if any.
-    pub(crate) fn moved(&self, key: u32) -> Option<(i32, i32)> {
-        self.moved.get(&key).copied()
+    /// Whether any compiled GPU motion schedule is still unsettled at `now`
+    /// (relative to `host_epoch`) and requires smooth vsync redraws.
+    pub(crate) fn has_active(&self, now: Instant, host_epoch: Instant) -> bool {
+        let time = now.saturating_duration_since(host_epoch);
+        let (ms, us) = MotionSegment::split_time(time);
+        self.groups.iter().any(|g| !g.schedule.is_settled_at(ms, us))
     }
 
-    /// Where a marker over the scene's point of interest goes
-    /// (`scene::Scene::focus_motion`): moved as its piece's sprites were
-    /// this frame, in the pixels of views showing the world `downscale`
-    /// times smaller (the focus's); else the focus.
-    pub(crate) fn focus_at(&self, scene: &scene::Scene, downscale: u32) -> Option<(i32, i32)> {
+    /// Evaluates piece `key`'s displacement at host time `time`, if non-zero.
+    pub(crate) fn moved_at(&self, key: u32, time: Duration) -> Option<(i32, i32)> {
+        self.schedules
+            .get(&key)
+            .map(|s| s.evaluate_at(time))
+            .filter(|&o| o != (0, 0))
+    }
+
+    /// Approximate focus position at `time` (in downscaled world pixels) for
+    /// visibility checks such as arrow bobbing culling.
+    pub(crate) fn focus_at(&self, scene: &scene::Scene, time: Duration, downscale: u32) -> Option<(i32, i32)> {
         let Some(m) = scene.focus_motion else { return scene.focus };
         let n = downscale.max(1) as i32;
-        let (dx, dy) = self.moved.get(&m.key).copied().filter(|_| m.key != 0).unwrap_or((0, 0));
+        let (dx, dy) = self.moved_at(m.key, time).filter(|_| m.key != 0).unwrap_or((0, 0));
         Some((m.from.0 + dx / n, m.from.1 + dy / n))
     }
-}
-
-/// What a frame moves: the world's sprites (ranges) and cells (layer,
-/// column, row) by their offsets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Moves {
-    pub sprites: Vec<((u32, u32), (i32, i32))>,
-    pub cells: Vec<((u32, u32, u32), (i32, i32))>,
-}
-
-impl Moves {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sprites.is_empty() && self.cells.is_empty()
-    }
-}
-
-/// Moves the world's sprites (`world.free`, the scene's sprites first, in
-/// order) and cells to where the scene puts them plus their offsets.
-pub(crate) fn apply(world: &mut tile_render::TileWorld, scene: &scene::Scene, moves: &Moves) {
-    for &((start, end), (dx, dy)) in &moves.sprites {
-        for i in start as usize..end as usize {
-            if let (Some(placed), Some(s)) = (world.free.get_mut(i), scene.sprites.get(i)) {
-                placed.x = s.x + dx;
-                placed.y = s.y + dy;
-            }
-        }
-    }
-    for &((layer, col, row), by) in &moves.cells {
-        move_cell(world, scene, (layer, col, row), by);
-    }
-}
-
-/// Sets a cell's offset to the scene's plus `by`, on a layer with offsets.
-pub(crate) fn move_cell(world: &mut tile_render::TileWorld, scene: &scene::Scene, (layer, col, row): (u32, u32, u32), (dx, dy): (i32, i32)) {
-    let shape = scene.shape;
-    if col >= shape.cols || row >= shape.rows || !world.layers().get(layer as usize).is_some_and(|l| l.per_cell_offset) {
-        return;
-    }
-    let base = scene.layers.get(layer as usize).and_then(|l| l.offsets.as_ref()).and_then(|o| o.get((row * shape.cols + col) as usize)).copied().unwrap_or((0, 0));
-    let clamp = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-    world.set_offset(tile_render::LayerId(layer as usize), col, row, (clamp(i32::from(base.0) + dx), clamp(i32::from(base.1) + dy)));
 }
 
 #[cfg(test)]

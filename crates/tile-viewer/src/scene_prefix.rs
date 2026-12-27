@@ -178,12 +178,21 @@ pub(crate) struct DrawableWork {
     pub full_cell_copies: usize,
     pub changed_cell_copies: usize,
     pub cell_mapping_checks: usize,
+    /// True when any map/slot cell changed its masked/unmasked availability on
+    /// this refresh (requiring a `TileWorld` cell rebuild), false for pure
+    /// free-sprite/UI/font growths.
+    pub unmasked_cells_changed: bool,
+    /// True when the sanitized `DrawableScene` currently has at least one
+    /// map/slot cell value masked out by prefix sanitization.
+    pub has_masked_cells: bool,
 }
 
 pub(crate) fn refresh_drawable_scene(current: &mut Option<DrawableScene>, drawable_version: u64, drawable: &Compiled, future: &Compiled, source: &Scene, previous_sequence: u64, changes: &scene::Changes) -> (Arc<Scene>, DrawableWork) {
     let mut work = DrawableWork::default();
     if current.as_ref().is_some_and(|c| c.sequence == source.seq && c.drawable_version == drawable_version && c.command_version == source.assets) {
-        return (current.as_ref().expect("matched").scene.clone(), work);
+        let cached = current.as_ref().expect("matched");
+        work.has_masked_cells = cached.cells.values().any(|&avail| !avail);
+        return (cached.scene.clone(), work);
     }
     let initial = current.is_none();
     if initial {
@@ -278,6 +287,8 @@ pub(crate) fn refresh_drawable_scene(current: &mut Option<DrawableScene>, drawab
     cached.sequence = source.seq;
     cached.drawable_version = drawable_version;
     cached.command_version = source.assets;
+    work.has_masked_cells = cached.cells.values().any(|&avail| !avail);
+    work.unmasked_cells_changed = !changed_layers.is_empty() || (initial && work.has_masked_cells);
     (cached.scene.clone(), work)
 }
 
@@ -672,5 +683,23 @@ mod incremental_drawable_tests {
         let (actual, work) = refresh_drawable_scene(&mut cached, 1, &old, &future, &source, source.seq - 1, &Changes::default());
         assert_eq!(*actual, drawable_scene(&old, &future, &source));
         assert_eq!(work.full_cell_copies, 131072);
+    }
+    #[test]
+    fn free_sprite_only_growth_reports_no_masked_or_unmasked_cells() {
+        let (old, future, mut source) = fixture();
+        let known = old.value("base", "old/0").unwrap();
+        // Every map and slot cell uses an already-available base value; only free sprites reference future art.
+        source.layers[0].values.fill(known);
+        source.slots[0].cells.values.fill(known);
+        let mut cached = None;
+        let (first, work1) = refresh_drawable_scene(&mut cached, 1, &old, &future, &source, 0, &Changes { world: true, ..Default::default() });
+        assert!(!work1.has_masked_cells);
+        assert!(!work1.unmasked_cells_changed);
+        assert_eq!(first.sprites[0].clip, Some([0; 4]));
+        drop(first);
+        let (second, work2) = refresh_drawable_scene(&mut cached, 2, &future, &future, &source, source.seq, &Changes::default());
+        assert!(!work2.has_masked_cells);
+        assert!(!work2.unmasked_cells_changed);
+        assert_ne!(second.sprites[0].clip, Some([0; 4]));
     }
 }

@@ -567,24 +567,19 @@ pub struct QueuedShown {
     pub button: Option<[i32; 4]>,
 }
 
-/// How far each queued report waiting behind the first shows below and
-/// right of the one before it (canvas pixels).
-pub const QUEUE_STEP: i32 = 10;
-/// How far the queued reports keep from the canvas's edges over the world.
+/// How far the queued report keeps from the canvas's edges over the world.
 pub const QUEUE_MARGIN: i32 = 16;
 
-/// Where the queued reports of `sizes` (as shown, the first one to read
-/// first) go in `region`, their top-left corners: at its top-right, out of
-/// the way of the play in the world's middle and of a modal popup over the
-/// menus (`MODAL_TOP`, across in the middle), which would hide them. The
-/// ones waiting behind the first show a little below and right of it, as a
-/// stack.
+/// Where the single active queued report (`sizes.first()`) goes in `region`,
+/// its top-left corner: at its top-right with zero visual stacking offset,
+/// clear of the world's middle and of a modal popup over the menus.
 pub fn queued_places(sizes: &[(i32, i32)], region: [i32; 4]) -> Vec<(i32, i32)> {
-    let Some(&(w, _)) = sizes.first() else { return Vec::new() };
-    let behind = (sizes.len() as i32 - 1) * QUEUE_STEP;
     let [rx, ry, rw, _] = region;
-    let first = (rx + (rw - QUEUE_MARGIN - w - behind).max(0), ry + QUEUE_MARGIN);
-    (0..sizes.len() as i32).map(|k| (first.0 + k * QUEUE_STEP, first.1 + k * QUEUE_STEP)).collect()
+    sizes
+        .iter()
+        .take(1)
+        .map(|&(w, _)| (rx + (rw - QUEUE_MARGIN - w).max(0), ry + QUEUE_MARGIN))
+        .collect()
 }
 
 /// The space kept between the loading bar and a popup it is moved clear of.
@@ -858,15 +853,26 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
     let menu = panned(menu);
     // The modal popup's map and its rectangle in the driver's window.
     let mut modal_shown: Option<(Affine, [i32; 4])> = None;
-    // The queued reports (`Interface::queued`, those the layout still
-    // shows: a view without a camera is closing), at the top-right of the
-    // window (of the menus' region while a game loads).
-    let queued_views: Vec<(u32, u64, Option<[i32; 4]>, Camera)> = parts.queued.iter().filter_map(|q| {
-        let i = scene.views.iter().position(|v| v.id == q.view)?;
-        let camera = frame.cameras[frame.view_cameras.get(i).copied().flatten()? as usize];
-        (camera.viewport.0 > 0 && camera.viewport.1 > 0).then_some((q.view, q.serial, q.button, camera))
-    }).collect();
-    let queue_region = if over_world { canvas_rect } else { modal_region };
+    // Strictly one queued report (`Interface::queued`) is shown at a time, at
+    // the top-right of the window (of the menus' region while a game loads),
+    // shifted below any top-right FPS overlay (`frame.queue_top_inset`).
+    let queued_views: Vec<(u32, u64, Option<[i32; 4]>, Camera)> = parts
+        .queued
+        .iter()
+        .filter_map(|q| {
+            let i = scene.views.iter().position(|v| v.id == q.view)?;
+            let camera = frame.cameras[frame.view_cameras.get(i).copied().flatten()? as usize];
+            (camera.viewport.0 > 0 && camera.viewport.1 > 0).then_some((q.view, q.serial, q.button, camera))
+        })
+        .take(1)
+        .collect();
+    let mut queue_region = if over_world { canvas_rect } else { modal_region };
+    if frame.queue_top_inset > 0 && queue_region[0] + queue_region[2] > canvas.0 as i32 / 2 {
+        let top = queue_region[1].max(frame.queue_top_inset);
+        let shift = top - queue_region[1];
+        queue_region[1] = top;
+        queue_region[3] = (queue_region[3] - shift).max(1);
+    }
     let queue_zoom = |camera: &Camera| fit_at_most(if over_world { plan.menu.zoom } else { menu.zoom },
         Some([0, 0, camera.viewport.0 as i32, camera.viewport.1 as i32]), region_size(Some(queue_region)));
     let queued_sizes: Vec<(i32, i32)> = queued_views.iter().map(|(.., c)| {
@@ -884,6 +890,7 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
     }).collect();
     // The loading bar's camera and rectangle (the driver's pixels).
     let mut bar: Option<(usize, [i32; 4])> = None;
+    let mut hidden_queued_views: Vec<usize> = Vec::new();
     // The views in the order they are painted, their cameras' (popups by
     // their place in the modal stack, not by id): what shows on top takes
     // the pointer, the last of `shown` that holds it.
@@ -918,11 +925,14 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
             }
             continue;
         }
-        // A queued report (`Interface::queued`): where `queued_places`
-        // put it. It takes no pointer input of the driver's (the layout
-        // reads it).
-        if let Some(&(_, at, zoom)) = queued_at.iter().find(|q| q.0 == v.id) {
-            pieces[c] = Some(Affine { from: o, to: at, zoom });
+        // A queued report (`Interface::queued`): where `queued_places` put the
+        // active card; any prefetched waiting card gets no camera.
+        if parts.queued.iter().any(|q| q.view == v.id) {
+            if let Some(&(_, at, zoom)) = queued_at.iter().find(|q| q.0 == v.id) {
+                pieces[c] = Some(Affine { from: o, to: at, zoom });
+            } else {
+                hidden_queued_views.push(i);
+            }
             continue;
         }
         // The loading bar: where the menu it was cut out of puts it, or over a
@@ -1165,6 +1175,11 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
         }
     }
     let mut cameras = Vec::with_capacity(frame.cameras.len() + extra + 1 + slots);
+    for i in hidden_queued_views {
+        if let Some(slot) = frame.view_cameras.get_mut(i) {
+            *slot = None;
+        }
+    }
     let mut index = vec![0u32; frame.cameras.len()];
     frame.cursor_slots.clear();
     for (k, camera) in frame.cameras.iter().enumerate() {
@@ -3847,7 +3862,7 @@ mod tests {
                                 let (bar_k, bar_c) = camera_of(BAR);
                                 let (popup_k, popup_c) = camera_of(257);
                                 let mut dialogs = vec![(popup_k, drawn(&popup_c))];
-                                assert_eq!(arranged.queued.len(), queued, "{what}");
+                                assert_eq!(arranged.queued.len(), queued.min(1), "{what}");
                                 for q in &arranged.queued {
                                     let (k, c) = camera_of(q.view);
                                     assert_eq!(drawn(&c), q.rect, "{what}: the queued report where the layout reads it");
@@ -3882,14 +3897,45 @@ mod tests {
     }
 
     #[test]
-    fn queued_reports_stack_at_the_top_right() {
+    fn queued_reports_display_single_card_at_top_right_and_clear_fps_inset() {
         let region = [0, 0, 1600, 900];
         let places = queued_places(&[(300, 200), (300, 200)], region);
-        assert_eq!(places, vec![(1600 - QUEUE_MARGIN - 300 - QUEUE_STEP, QUEUE_MARGIN), (1600 - QUEUE_MARGIN - 300, QUEUE_MARGIN + QUEUE_STEP)]);
+        assert_eq!(places, vec![(1600 - QUEUE_MARGIN - 300, QUEUE_MARGIN)]);
         assert_eq!(queued_places(&[(300, 200)], [100, 50, 800, 600]), vec![(900 - QUEUE_MARGIN - 300, 50 + QUEUE_MARGIN)]);
         assert!(queued_places(&[], region).is_empty());
         // Wider than the region: at its left edge, not off it.
         assert_eq!(queued_places(&[(2000, 200)], region)[0].0, 0);
+
+        // `queue_top_inset` shifts queued reports cleanly below the FPS overlay.
+        use scene::{QueuedPopup, View, ViewState};
+        let scene = Scene {
+            screen_size: (1920, 1080),
+            shape: scene::WorldShape { cols: 16, rows: 16, ..Default::default() },
+            views: vec![
+                ViewState { id: 0, view: View { viewport: (0, 0), ..Default::default() }, overlay: vec![] },
+                ViewState { id: 0x1100, view: View { interface_only: true, origin: (0, 0), viewport: (376, 263), ..Default::default() }, overlay: vec![] },
+                ViewState { id: 0x1101, view: View { interface_only: true, origin: (0, 0), viewport: (376, 263), ..Default::default() }, overlay: vec![] },
+            ],
+            interface: scene::Interface {
+                queued: vec![
+                    QueuedPopup { view: 0x1100, serial: 1, button: Some([340, 220, 24, 24]) },
+                    QueuedPopup { view: 0x1101, serial: 2, button: Some([340, 220, 24, 24]) },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let settings = Resolution { pixel_scale: 1, scale_menus: true, menu_scale_percent: 100.0, ..Default::default() };
+        let p = plan((1920, 1080), (1920, 1080), &settings);
+        let mut layout = layout::Layout::default();
+        layout.driver_screen = Some(p.screen);
+        layout.menu_scale = p.menu.zoom;
+        let mut frame = layout.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+        frame.queue_top_inset = 114;
+        let arranged = arrange_panned(&p, &scene, &mut frame, &mut layout.menu_pan, |_| None);
+        assert_eq!(arranged.queued.len(), 1, "strictly one queued report displayed");
+        assert_eq!(arranged.queued[0].serial, 1);
+        assert_eq!(arranged.queued[0].rect[1], 114 + QUEUE_MARGIN);
     }
 
     #[test]

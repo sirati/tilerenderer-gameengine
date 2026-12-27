@@ -23,6 +23,9 @@ pub(super) struct Detached {
     presses: Vec<WorldPress>,
     /// Closed here, until the driver stops sending them (not drawn).
     closing: Vec<u64>,
+    /// All detached serials present in the last scene passed to `detached_update`.
+    scene_serials: Vec<u64>,
+    scene_serials_known: bool,
     /// `Input::CloseDetached` not sent yet.
     outbox: Vec<Input>,
     /// Buttons whose press closed one: their release does nothing either.
@@ -68,6 +71,25 @@ impl Detached {
     pub(super) fn take_inputs(&mut self) -> Vec<Input> {
         std::mem::take(&mut self.outbox)
     }
+
+    /// Adopts presented detached-box geometry while preserving live presses,
+    /// closing serials, outbox, swallowed buttons, and pending unpans.
+    pub(super) fn adopt_presented(&mut self, frame: Detached) {
+        if frame.scene_serials_known {
+            self.closing.retain(|s| frame.scene_serials.contains(s));
+            self.scene_serials = frame.scene_serials;
+            self.scene_serials_known = true;
+            for serial in frame.closing {
+                if self.scene_serials.contains(&serial) && !self.closing.contains(&serial) {
+                    self.closing.push(serial);
+                    self.outbox.push(Input::CloseDetached { serial });
+                }
+            }
+        } else {
+            self.closing.retain(|s| frame.kept.iter().any(|k| k.serial == *s));
+        }
+        self.kept = frame.kept.into_iter().filter(|k| !self.closing.contains(&k.serial)).collect();
+    }
 }
 
 impl Layout {
@@ -90,6 +112,8 @@ impl Layout {
         let size = |view: u32| scene.view(view).map_or((0, 0), |v| (v.view.viewport.0 as i32, v.view.viewport.1 as i32));
         let shown: Vec<Hit> = self.shown.iter().map(|(hit, _)| *hit).collect();
         let d = &mut self.detached;
+        d.scene_serials = popups.iter().map(|p| p.serial).collect();
+        d.scene_serials_known = true;
         let gone: Vec<u64> = d.kept.iter().filter(|k| !popups.iter().any(|p| p.serial == k.serial)).map(|k| k.serial).collect();
         for serial in gone {
             d.forget(serial);

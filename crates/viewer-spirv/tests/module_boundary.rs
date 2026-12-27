@@ -22,7 +22,7 @@ fn entries(bytes: &[u8]) -> Vec<String> {
 fn compiled_module_contains_only_its_owned_effect_entry_points() {
     for (bytes, dual) in [(viewer_spirv::SPIRV, true), (viewer_spirv::SPIRV_FALLBACK, false)] {
         let found = entries(bytes);
-        for required in ["tile_vs", "tile_fs", "output_fs", "painted_fs"] {
+        for required in ["tile_vs", "tile_fs", "output_fs", "painted_fs", "tile_motion_cs"] {
             assert!(found.iter().any(|name| name == required), "missing {required}: {found:?}");
         }
         for forbidden in ["lens_vs", "lens_fs", "lens_copy_fs"] {
@@ -30,5 +30,25 @@ fn compiled_module_contains_only_its_owned_effect_entry_points() {
         }
         assert_eq!(found.iter().any(|name| name == "text_dual_fs"), dual);
         assert_eq!(found.iter().any(|name| name == "subpixel_dual_fs"), dual);
+        validate_spirv(bytes);
     }
+}
+
+fn validate_spirv(bytes: &[u8]) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("spirv-val")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spirv-val must be installed to validate compiled SPIR-V");
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "spirv-val failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

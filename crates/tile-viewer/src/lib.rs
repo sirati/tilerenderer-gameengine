@@ -960,6 +960,18 @@ fn world_bounds(compiled: &Compiled, scene: &Scene) -> layout::WorldBounds {
     layout::WorldBounds { size: ((s.cols * col) as i32, (s.rows * step.1) as i32), wrap: (s.wrap_x, s.wrap_y) }
 }
 
+/// The world's full-size extent in pixels (unscaled by [`world_downscale`])
+/// and how it wraps, for full-size GPU motion coordinates.
+fn world_bounds_full(compiled: &Compiled, scene: &Scene) -> layout::WorldBounds {
+    let s = scene.shape;
+    let step = compiled.step;
+    let col = match compiled.layout {
+        tile_render::Layout::Staggered => 2 * step.0,
+        tile_render::Layout::Orthogonal => step.0,
+    };
+    layout::WorldBounds { size: ((s.cols * col) as i32, (s.rows * step.1) as i32), wrap: (s.wrap_x, s.wrap_y) }
+}
+
 /// Sprite sets the viewer draws its markers with, if the description has
 /// them (anchored at the point they mark).
 pub const CURSOR_SPRITE: &str = "Viewer@cursor/0";
@@ -1617,12 +1629,15 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
         camera_arrival_reported: None,
         sprite_lifetimes: sprite_lifetimes::SpriteLifetimes::default(),
         piece_motions: piece_motions::PieceMotions::default(),
+        drawn_motions: Arc::new(Vec::new()),
+        motions_active: false,
         pending_scene: None,
         future_metadata: None,
         drawable_scene: None,
         world_command_version: 0,
         world_needs_full_rebuild: true,
         world_had_prefix_mask: false,
+        world_had_masked_cells: false,
         pending_ui: None,
         next_frame_id: 1,
         worker_world_version: 0,
@@ -2073,6 +2088,7 @@ fn sync_world_tables(compiled: &Compiled, world: &mut TileWorld) -> WorldTableSy
 struct WorldStep {
     full: bool,
     tables_changed: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     cells_changed: bool,
     free_changed: bool,
 }
@@ -2097,6 +2113,10 @@ struct App {
     camera_arrival_reported: Option<u64>,
     sprite_lifetimes: sprite_lifetimes::SpriteLifetimes,
     piece_motions: piece_motions::PieceMotions,
+    /// Last GPU motion groups sent to `render_worker`.
+    drawn_motions: Arc<Vec<tile_render::MotionGroup>>,
+    /// Whether active GPU motions still need vsync redraws.
+    motions_active: bool,
     /// One immutable future snapshot prevents later optional art generations
     /// from moving the adoption target. Display keeps coalescing newer work.
     pending_scene: Option<PendingScene>,
@@ -2108,8 +2128,12 @@ struct App {
     /// non-prefix-preserving growths; stays false across append-only growths.
     world_needs_full_rebuild: bool,
     /// Whether the previously built `self.world` used a prefix-masked
-    /// `drawable_scene` (must rebuild when unmasked).
+    /// `drawable_scene` (free sprites / overlays may unmask when art commits).
     world_had_prefix_mask: bool,
+    /// Whether the previously built `self.world` actually had map or slot cells
+    /// zeroed out by prefix masking (only then does unmasking require a full
+    /// `TileWorld` cell rebuild).
+    world_had_masked_cells: bool,
     pending_ui: Option<ui_submission::PendingUi>,
     next_frame_id: u64,
     worker_world_version: u64,
@@ -3848,6 +3872,14 @@ impl App {
         }
     }
 
+    fn request_queued_redraw(&mut self) {
+        if self.layout.take_queued_redraw() {
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
+    }
+
     /// What the layout asks of the window: the mouse captured or let go,
     /// the system pointer moved (held at the divider, or put where the world
     /// cursor was), another pointer shape. The pointer never shows where it
@@ -3928,6 +3960,7 @@ impl App {
                 }
             }
         }
+        self.request_queued_redraw();
         self.update_system_pointer(event_loop);
         self.layout.set_pointer_at_edge(self.machine.edge());
         if let Some(gpu) = &self.gpu {
@@ -4347,11 +4380,13 @@ impl App {
                     if base != self.whole_version || through <= self.assets_version { continue; }
                     self.apply_growth_committed(base, through, &growth, preserves_prefix, &cursor_art);
                 }
-                render_worker::Event::Presented { id, worker_prepare, .. } => self.commit_ui(id, worker_prepare),
-                render_worker::Event::Bitmap { id, width, height, pixels, worker_prepare, .. } => {
+                render_worker::Event::Presented { id, worker_prepare, motions_active, .. } => {
+                    self.commit_ui(id, worker_prepare, motions_active);
+                }
+                render_worker::Event::Bitmap { id, width, height, pixels, worker_prepare, motions_active, .. } => {
                     // A reply queued before resize cannot be retracted by
                     // the worker. Validate before any OS bitmap mutation.
-                    if !self.reply_matches_configuration(id) { self.commit_ui(id, worker_prepare); continue; }
+                    if !self.reply_matches_configuration(id) { self.commit_ui(id, worker_prepare, motions_active); continue; }
                     #[cfg(target_os = "macos")]
                     {
                         let result = self.gpu.as_mut().and_then(|gpu| gpu.bitmap.as_mut()).ok_or_else(|| ViewerError::SoftwarePresent("bitmap presenter is absent".into()))
@@ -4361,10 +4396,10 @@ impl App {
                             self.error = Some(error);
                             continue;
                         }
-                        self.commit_ui(id, worker_prepare);
+                        self.commit_ui(id, worker_prepare, motions_active);
                     }
                     #[cfg(not(target_os = "macos"))]
-                    { let _ = (id, width, height, pixels, worker_prepare); self.error = Some(ViewerError::SoftwarePresent("unexpected bitmap frame".into())); }
+                    { let _ = (id, width, height, pixels, worker_prepare, motions_active); self.error = Some(ViewerError::SoftwarePresent("unexpected bitmap frame".into())); }
                 }
                 render_worker::Event::Retry { id } => {
                     if let Some(d) = &mut self.diagnostics { d.retried += 1; }
@@ -4435,22 +4470,30 @@ impl App {
         changes: &scene::Changes,
         view_cameras: &[Option<u32>],
         has_future_layout: bool,
+        prefix_cells_unmasked: bool,
+        prefix_has_masked_cells: bool,
         t: &mut Instant,
     ) -> WorldStep {
         // Cells and free sprites have independent update paths. Local
         // interaction looks replace only the free sprites they affect.
         // Append-only prefix-preserving growths keep the existing TileWorld
         // cells intact when record strides and layer structure stay unchanged,
-        // falling back to a full rebuild whenever any table widens or changes
-        // structure.
+        // falling back to a full rebuild only when masked map/slot cells
+        // actually unmasked or when any table widened or changed structure.
         let views_moved = view_cameras != self.drawn_views.as_slice() || self.drawn_overlay != self.built_overlay;
-        let unmasking = self.world_had_prefix_mask
+        let unmasking_cells = if has_future_layout {
+            prefix_cells_unmasked
+        } else {
+            self.world_had_masked_cells
+        };
+        let unmasking_free = self.world_had_prefix_mask
             && (!has_future_layout || self.assets_version != self.world_assets_version);
         let command_advanced_raw = self.world_command_version != scene.assets
+            || unmasking_free
             || (scene.assets == 0 && self.world_assets_version != self.assets_version);
         let table_incompatible = !self.world_needs_full_rebuild
             && !changes.world
-            && !unmasking
+            && !unmasking_cells
             && command_advanced_raw
             && self
                 .world
@@ -4459,14 +4502,14 @@ impl App {
         let full = self.world_needs_full_rebuild
             || changes.world
             || self.world.is_none()
-            || unmasking
+            || unmasking_cells
             || table_incompatible;
         let command_advanced = !full && command_advanced_raw;
         let mut tables_changed = false;
         // (A view's own layers: slots the scene added, removed or changed.)
         let slots_changed = !full && (changes.slots || !changes.slot_cells.is_empty());
         let cells_changed = !full && (!changes.cells.is_empty() || slots_changed);
-        let free_changed = !full && (changes.sprites || changes.views || views_moved || command_advanced);
+        let free_changed = !full && (changes.sprites || changes.views || views_moved || command_advanced || unmasking_free);
         if full {
             // Never clone an old pinned world merely to discard it here.
             self.world = Some(Arc::new(scene_world_arranged(&self.compiled, scene, view_cameras, &self.drawn_overlay)));
@@ -4498,6 +4541,7 @@ impl App {
         }
         self.world_needs_full_rebuild = false;
         self.world_had_prefix_mask = has_future_layout;
+        self.world_had_masked_cells = has_future_layout && prefix_has_masked_cells;
         if full || free_changed {
             for (index, sprite) in Arc::make_mut(self.world.as_mut().expect("built above")).free.iter_mut().enumerate() {
                 sprite.clip = self.sprite_lifetimes.clip(index, sprite.clip);
@@ -4538,7 +4582,7 @@ impl App {
         }
     }
 
-    fn commit_ui(&mut self, id: u64, worker_prepare: Duration) {
+    fn commit_ui(&mut self, id: u64, worker_prepare: Duration, motions_active: bool) {
         if self.pending_replay.is_some_and(|(pending, _, _, _)| pending == id) {
             let (_, revision, started, main_prepare) = self.pending_replay.take().expect("matched above");
             if self.gpu.as_ref().is_none_or(|gpu| gpu.config_revision != revision) { return; }
@@ -4558,6 +4602,12 @@ impl App {
             ui_submission::Completion::Presented(pending) => pending,
         };
         self.patches.confirm_presented(id);
+        self.motions_active = motions_active;
+        if motions_active {
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
         let camera_receipt = pending.mapping.camera_arrival_receipt(&pending.frame);
         let unchanged_input = pending.input_revision == self.input_revision;
         let remapped_pointer = pending.mapping.activate(self, unchanged_input);
@@ -4626,8 +4676,8 @@ impl App {
             id, config_revision: gpu.config_revision, base: self.whole_version, through: self.assets_version, world: None,
             world_version: self.worker_world_version, previous_world_version: self.worker_world_version,
             replace_world: false, dirty: tile_render::Dirty::All, free_changed: false,
-            markers: Vec::new(), cameras: Vec::new(), copies: picture.copies.clone(), overlay_from: 0,
-            tick: self.shown_scene.tick, host_tick_ms: self.started.elapsed().as_millis() as u32, clear: self.config.clear, present: picture.present(&plan),
+            markers: Vec::new(), motions: None, cameras: Vec::new(), copies: picture.copies.clone(), overlay_from: 0,
+            tick: self.shown_scene.tick, host_time: self.drawn_at.unwrap_or(started).saturating_duration_since(self.started), clear: self.config.clear, present: picture.present(&plan),
             patches: Vec::new(), background: tile_render::BackgroundSampling::Dither, main_prepare: started.elapsed(),
         });
         if let Some(d) = &mut self.diagnostics {
@@ -4694,17 +4744,18 @@ impl App {
         let future_layout = metadata.map(|m| m.layout.clone());
         let scene = self.shown_scene.as_ref();
         let layout_compiled = future_layout.as_deref().unwrap_or(&self.compiled);
+        // Unified vsync-locked timestamp driving layout, list scroll, GPU
+        // motions (`piece_motions`), and `TileRenderer::set_host_time`.
+        let raw_now = self.show_clock.next(std::time::Instant::now());
+        let show_now = self.drawn_at.map_or(raw_now, |at| at.max(raw_now));
+        let host_time = show_now.saturating_duration_since(self.started);
         let mut arranged = {
-            // (Its motion as of when it will show: `ShowClock`, kept monotonic
-            // across vsync/refresh-rate mode transitions.)
-            let raw_now = self.show_clock.next(std::time::Instant::now());
-            let now = self.drawn_at.map_or(raw_now, |at| at.max(raw_now));
             self.layout.show_period = self.show_clock.period;
             // (The lists' glides, by the same time.)
             self.list_scroll.follow(scene);
-            let lists_moving = match self.drawn_at.replace(now) {
+            let lists_moving = match self.drawn_at.replace(show_now) {
                 Some(at) => {
-                    let dt = now.saturating_duration_since(at);
+                    let dt = show_now.saturating_duration_since(at);
                     self.layout.advance(dt);
                     self.list_scroll.advance(dt.as_secs_f64())
                 }
@@ -4721,7 +4772,7 @@ impl App {
             self.layout.hud_scale = plan.frame;
             self.layout.window_pixel_scale = plan.factor();
             self.layout.pointer_present = Some(plan.present);
-            self.layout.frame_instant = Some(now);
+            self.layout.frame_instant = Some(show_now);
             // (What the interface covers changes with the scene/art only.)
             let iface_key: InterfaceCacheKey = (
                 scene.seq,
@@ -4746,6 +4797,11 @@ impl App {
             self.layout.menu_content = menu_content;
             let mut arranged = self.layout.frame(scene, window, self.config.overhang, rects, Some(bounds));
             arranged.list_offsets = self.list_scroll.offsets();
+            arranged.queue_top_inset = if self.settings.display.show_fps {
+                fps::reserved_height(layout_compiled, window, software, self.settings.display.fps_detailed)
+            } else {
+                0
+            };
             let compiled = layout_compiled;
             let shown = if let Some(memo) = self.arrange_memo.as_ref().filter(|m| {
                 m.scene_seq == scene.seq
@@ -4819,8 +4875,12 @@ impl App {
             frame_input(&mut self.preparing_inputs, &self.display, Input::Views { views, downscale });
         }
         if future_layout.is_none() { self.drawable_scene = None; }
+        let mut prefix_cells_unmasked = false;
+        let mut prefix_has_masked_cells = false;
         let render_scene = future_layout.as_ref().map(|future| {
             let (drawable, work) = scene_prefix::refresh_drawable_scene(&mut self.drawable_scene, self.assets_version, &self.compiled, future, scene, previous_scene_sequence, &changes);
+            prefix_cells_unmasked = work.unmasked_cells_changed;
+            prefix_has_masked_cells = work.has_masked_cells;
             if let Some(profile) = &mut self.profile {
                 profile.count("prefix full cell copies", work.full_cell_copies);
                 profile.count("prefix changed cell copies", work.changed_cell_copies);
@@ -4830,14 +4890,21 @@ impl App {
         });
         let scene_arc = render_scene.unwrap_or_else(|| self.shown_scene.clone());
         let scene = scene_arc.as_ref();
-        let WorldStep { full, tables_changed, cells_changed, free_changed } =
-            self.update_world_for_scene(scene, &changes, &arranged.view_cameras, future_layout.is_some(), &mut t);
+        let WorldStep { full, tables_changed, cells_changed: _, free_changed } = self.update_world_for_scene(
+            scene,
+            &changes,
+            &arranged.view_cameras,
+            future_layout.is_some(),
+            prefix_cells_unmasked,
+            prefix_has_masked_cells,
+            &mut t,
+        );
         let looks_metadata_changed = (full || scene.seq != self.drawn_seq) && looks::LookScene::refresh_shared(&mut self.look_scene, scene);
         if let Some(p) = &mut self.profile {
             p.count("cells changed", changes.cells.len());
         }
         let now = self.started.elapsed().as_secs_f64();
-        let replacements = self.feedback.replacements(&self.look_scene, now);
+        let replacements = self.feedback.replacements_with_local(&self.look_scene, now, self.layout.queued_pointer_state());
         let menu_was_scrolling = self.menu_scroll.running();
         let mut looks_changed = full || free_changed || looks_metadata_changed || self.feedback.drawn() != &self.drawn_looks[..]
             || self.menu_scroll.running() || self.menu_scroll.patched() || self.extensions.draws(scene);
@@ -4882,30 +4949,66 @@ impl App {
                 }
             }
         }
-        // Pieces sliding to the next tile (`piece_motions`), where this
-        // frame's time has them: the driver tells each slide once.
-        if let Some(offsets) = self.piece_motions.offsets(scene, started, full || cells_changed || free_changed || looks_changed, |key| self.display.walk(key)) {
-            if !offsets.is_empty() {
-                piece_motions::apply(Arc::make_mut(self.world.as_mut().expect("built above")), scene, &offsets);
-                looks_changed = true;
-                // (A frame-timing trace of the slides: `TILE_VIEWER_MOTION_TRACE=1`.)
-                static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| profile::env_on("TILE_VIEWER_MOTION_TRACE"));
-                if *TRACE {
-                    // Each moved piece: its key and where it is drawn (anchor + offset).
-                    let at: Vec<_> = scene.motions.iter().filter_map(|m| self.piece_motions.moved(m.key).map(|o| (m.key, m.anchor.0 + o.0, m.anchor.1 + o.1))).collect();
-                    log::info!("viewer: motion at {:.1} ms (scene {}): pieces at {at:?}", started.duration_since(self.started).as_secs_f64() * 1000.0, scene.seq);
+        // The viewer's markers on top of the world, for this frame only.
+        // Keep `Marker::Focus` at its canonical scene origin (`fm.from`) when
+        // `focus_motion` is active; `tile_motion_cs` displaces the marker
+        // sprites alongside the unit's cells and free sprites in one pass.
+        if let Some(fm) = scene.focus_motion {
+            for m in &mut arranged.markers {
+                if let layout::Marker::Focus(at) = m {
+                    *at = fm.from;
                 }
             }
         }
-        // The viewer's markers on top of the world, for this frame only.
-        // (The arrow over a piece on its way goes with it, on the same clock.)
-        let focus = self.piece_motions.focus_at(scene, world_downscale(scene));
-        for m in &mut arranged.markers {
-            if let (layout::Marker::Focus(at), Some(f)) = (m, focus) { *at = f; }
-        }
         let arrow_size = self.settings.accessibility.arrow_scale();
-        let bobbing = arrow_bobbing_visible_sized(self.settings.accessibility.arrow_bobbing, &arranged.markers, &arranged.cameras, world_downscale(scene), arrow_size);
-        let mut markers = marker_sprites_sized(&self.compiled, &arranged.markers, world_downscale(scene), self.started.elapsed(), bobbing, arrow_size);
+        let mut markers = marker_sprites_sized(&self.compiled, &arranged.markers, world_downscale(scene), host_time, false, arrow_size);
+        let focus_marker_indices: Vec<usize> = (0..markers.len()).collect();
+        // Compile GPU motion groups on the unified `ShowClock` timestamp;
+        // zero CPU TileWorld mutation occurs during active unit movement.
+        let full_bounds = world_bounds_full(&self.compiled, scene);
+        let world_period = (
+            if full_bounds.wrap.0 { full_bounds.size.0 } else { 0 },
+            if full_bounds.wrap.1 { full_bounds.size.1 } else { 0 },
+        );
+        let compiled_motions = self.piece_motions.compile(
+            scene,
+            show_now,
+            self.started,
+            world_period,
+            &focus_marker_indices,
+            |key| self.display.walk(key),
+        );
+        let motions_changed = compiled_motions != self.drawn_motions.as_slice();
+        if motions_changed {
+            self.drawn_motions = Arc::new(compiled_motions.to_vec());
+        }
+        let motions_active_now = self.piece_motions.has_active(show_now, self.started);
+        self.motions_active = motions_active_now;
+        if motions_active_now {
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+            static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| profile::env_on("TILE_VIEWER_MOTION_TRACE"));
+            if *TRACE {
+                let at: Vec<_> = scene.motions.iter().filter_map(|m| self.piece_motions.moved_at(m.key, host_time).map(|o| (m.key, m.anchor.0 + o.0, m.anchor.1 + o.1))).collect();
+                log::info!("viewer: motion at {:.1} ms (scene {}): pieces at {at:?}", host_time.as_secs_f64() * 1000.0, scene.seq);
+            }
+        }
+        // Re-evaluate arrow bobbing using the current moving focus position so
+        // bobbing stays visible when a selected unit moves into a viewport.
+        let bobbing_markers: Vec<layout::Marker> = if self.settings.accessibility.arrow_bobbing {
+            let focus_now = self.piece_motions.focus_at(scene, host_time, world_downscale(scene));
+            arranged.markers.iter().map(|&m| match (m, focus_now) {
+                (layout::Marker::Focus(_), Some(f)) => layout::Marker::Focus(f),
+                _ => m,
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let bobbing = arrow_bobbing_visible_sized(self.settings.accessibility.arrow_bobbing, &bobbing_markers, &arranged.cameras, world_downscale(scene), arrow_size);
+        if bobbing {
+            markers = marker_sprites_sized(&self.compiled, &arranged.markers, world_downscale(scene), host_time, true, arrow_size);
+        }
         markers.extend(glass_sprites(&self.compiled, &arranged.divider));
         markers.extend(separator_sprites(&arranged.separators));
         // The views marked on the minimap, where they are this frame
@@ -5057,10 +5160,31 @@ impl App {
         // scales).
         let show_fps = self.settings.display.show_fps && cameras.len() < tile_render::MAX_VIEWS;
         let seconds = self.started.elapsed().as_secs_f64();
+        let mut screen_overlay_camera = None;
         if show_fps {
             let camera = cameras.len() as u32;
             markers.extend_from_slice(self.fps.sprites(&self.compiled, self.assets_version, seconds, window, camera, software, self.settings.display.fps_detailed));
             cameras.push(Camera { cells: false, ..Camera::new(window) });
+            screen_overlay_camera = Some(camera);
+        }
+        // Sequential queued report progress badge (`shown/total`, hidden when
+        // only 1 report waits), rendered with existing `Viewer@glyphsN` sprites.
+        if let Some((rect, shown_idx, total)) = self.layout.queued_badge() {
+            let badge_camera = screen_overlay_camera.or_else(|| {
+                (cameras.len() < tile_render::MAX_VIEWS).then(|| {
+                    let camera = cameras.len() as u32;
+                    cameras.push(Camera { cells: false, ..Camera::new(window) });
+                    camera
+                })
+            });
+            if let Some(camera) = badge_camera {
+                let label = format!("{shown_idx}/{total}");
+                let n = fps::scale(window, label.len() + 2);
+                let cell_h = render_desc::glyph_cell(n).1 as i32;
+                let below = rect[1] + rect[3] + 4;
+                let top = if below + cell_h <= window.1 as i32 { below } else { (rect[1] + rect[3] - cell_h - 4).max(0) };
+                markers.extend(fps::badge_sprites(&self.compiled, &label, rect[0], top, window, n, camera));
+            }
         }
         // The host not answering (a busy or stuck game), over everything,
         // next to the driver's top-left buttons (`host_status`).
@@ -5113,12 +5237,13 @@ impl App {
             }
         }
         let frame_patches = self.patches.take_for_frame(id, self.whole_version, &self.compiled);
+        let packet_motions = (motions_changed || full || tables_changed).then(|| self.drawn_motions.clone());
         let mut packet = render_worker::Frame {
             id, config_revision: self.gpu.as_ref().expect("initialized").config_revision, base: self.whole_version, through: self.assets_version,
             world: self.world.clone(), world_version: id, previous_world_version: self.worker_world_version,
             replace_world: full || tables_changed, dirty, free_changed: free_changed || looks_changed,
-            markers: markers.clone(), cameras: drawn.cameras, copies: drawn.copies.clone(),
-            overlay_from: arranged.cameras.len(), tick: scene.tick, host_tick_ms: self.started.elapsed().as_millis() as u32, clear: self.config.clear, present: drawn.present,
+            markers: markers.clone(), motions: packet_motions, cameras: drawn.cameras, copies: drawn.copies.clone(),
+            overlay_from: arranged.cameras.len(), tick: scene.tick, host_time, clear: self.config.clear, present: drawn.present,
             patches: frame_patches, background, main_prepare: started.elapsed(),
         };
         self.drawn_markers = markers;
@@ -5228,6 +5353,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 self.draw();
                 self.unlock_after_frame();
+                self.request_queued_redraw();
                 self.update_system_pointer(event_loop);
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -5355,6 +5481,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.receive_worker();
         self.log_pointer_rate();
+        self.request_queued_redraw();
         self.update_system_pointer(event_loop);
         if self.error.is_some() || self.stop.load(std::sync::atomic::Ordering::Acquire) {
             event_loop.exit();
@@ -5423,6 +5550,7 @@ impl ApplicationHandler for App {
         // (Snapping may have put the pointer somewhere, or let go of it.)
         self.apply_layout_requests(event_loop);
         let now = Instant::now();
+        changed |= self.motions_active || self.piece_motions.has_active(now, self.started);
         let ready = self.frame_clock.ready(now, changed);
         if ready {
             // Pace retries even before the first scene arrives or while a
@@ -5450,6 +5578,7 @@ impl ApplicationHandler for App {
                 if matches!(gpu.config.present_mode, wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate) {
                     self.draw();
                     self.unlock_after_frame();
+                    self.request_queued_redraw();
                     self.update_system_pointer(event_loop);
                 } else {
                     gpu.window.request_redraw();
@@ -6027,7 +6156,7 @@ mod patch_and_growth_tests {
         world.set(tile_render::LayerId(0), 7, 3, 249);
         world.set_phase(tile_render::LayerId(0), 7, 3, 19);
         world.set_offset(tile_render::LayerId(0), 7, 3, (-5, 11));
-        assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 32 * 6)));
+        assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 32 * 8)));
 
         compiled.layers[0].lut.resize(255, set);
         assert_eq!(compiled.layers[0].value_bytes(), 1);
@@ -6054,7 +6183,7 @@ mod patch_and_growth_tests {
         compiled.layers[0].lut.resize(65_535, set);
         assert_eq!(compiled.layers[0].value_bytes(), 2);
         let mut wide = compiled.world(4, 2, false, false);
-        assert_eq!(wide.packed_record(0, tile_render::ALL_CELLS), Some((0, 8 * 7)));
+        assert_eq!(wide.packed_record(0, tile_render::ALL_CELLS), Some((0, 8 * 8)));
         compiled.layers[0].lut.resize(65_536, set);
         assert_eq!(compiled.layers[0].value_bytes(), 2);
         assert_eq!(sync_world_tables(&compiled, &mut wide), WorldTableSync::UpdatedInPlace);
@@ -6193,12 +6322,12 @@ mod patch_and_growth_tests {
         };
 
         let mut t = Instant::now();
-        let initial = app.update_world_for_scene(&scene, &scene::Changes { world: true, ..Default::default() }, &[], false, &mut t);
+        let initial = app.update_world_for_scene(&scene, &scene::Changes { world: true, ..Default::default() }, &[], false, false, false, &mut t);
         assert!(initial.full);
         {
             let world = app.world.as_ref().unwrap();
-            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 198_144)));
-            assert_eq!(world.packed_record(0, high_cell as u32), Some((high_cell * 6, 6)));
+            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, total * 8)));
+            assert_eq!(world.packed_record(0, high_cell as u32), Some((high_cell * 8, 8)));
             assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 200);
         }
         let _ = take_world_dirty(app.world.as_mut().unwrap());
@@ -6214,6 +6343,8 @@ mod patch_and_growth_tests {
             &scene::Changes { cells: vec![(0, high_cell as u32)], ..Default::default() },
             &[],
             false,
+            false,
+            false,
             &mut t,
         );
         assert!(!step_256.full && step_256.tables_changed && step_256.cells_changed);
@@ -6221,15 +6352,15 @@ mod patch_and_growth_tests {
             let world = app.world.as_ref().unwrap();
             assert_eq!(world.layers()[0].lut.len(), 256);
             assert_eq!(world.layers()[0].value_bytes(), 1);
-            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 198_144)));
+            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, total * 8)));
             assert_eq!(world.get(tile_render::LayerId(0), high_col, high_row), 255);
         }
         let _ = take_world_dirty(app.world.as_mut().unwrap());
 
-        // Step B: grow 256 -> 300 (crosses 256 -> 257, widens 1 -> 2 value bytes, 6 -> 7 record bytes).
+        // Step B: grow 256 -> 300 (crosses 256 -> 257, widens 1 -> 2 value bytes).
         let pinned_old = app.world.as_ref().unwrap().clone();
         app.apply_growth_committed(1, 3, &g_to_300.without_pixels(), true, &cursor::Art::default());
-        assert!(app.world_needs_full_rebuild, "256 -> 300 widens record_bytes and must rebuild");
+        assert!(app.world_needs_full_rebuild, "256 -> 300 widens value_bytes and must rebuild");
         scene.seq = 3;
         scene.assets = 3;
         scene.layers[0].values[high_cell] = 256;
@@ -6246,18 +6377,20 @@ mod patch_and_growth_tests {
             },
             &[],
             false,
+            false,
+            false,
             &mut t,
         );
         assert!(step_300.full, "widening must fall back to full TileWorld rebuild");
         // Pinned old world remained untouched (never cloned-to-discard or mutated).
-        assert_eq!(pinned_old.packed_record(0, tile_render::ALL_CELLS), Some((0, 198_144)));
+        assert_eq!(pinned_old.packed_record(0, tile_render::ALL_CELLS), Some((0, total * 8)));
         assert_eq!(pinned_old.layers()[0].lut.len(), 256);
         {
             let world = app.world.as_ref().unwrap();
             assert_eq!(world.layers()[0].lut.len(), 300);
             assert_eq!(world.layers()[0].value_bytes(), 2);
-            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, 231_168)));
-            assert_eq!(world.packed_record(0, high_cell as u32), Some((199_535, 7)));
+            assert_eq!(world.packed_record(0, tile_render::ALL_CELLS), Some((0, total * 8)));
+            assert_eq!(world.packed_record(0, high_cell as u32), Some((high_cell * 8, 8)));
             assert_eq!(world.dirty(), &tile_render::Dirty::All);
             // Untouched old cells kept exact values and offsets.
             assert_eq!(world.get(tile_render::LayerId(0), 0, 0), 1);
@@ -6274,7 +6407,7 @@ mod patch_and_growth_tests {
         }
         let _ = take_world_dirty(app.world.as_mut().unwrap());
 
-        // Step C: subsequent incremental scene_cells_changed works at widened 7-byte stride.
+        // Step C: subsequent incremental scene_cells_changed works at widened 2-byte value width.
         scene.seq = 4;
         scene.layers[0].values[high_cell] = 275;
         scene.layers[0].values[0] = 42;
@@ -6287,6 +6420,8 @@ mod patch_and_growth_tests {
                 ..Default::default()
             },
             &[],
+            false,
+            false,
             false,
             &mut t,
         );
@@ -6309,7 +6444,7 @@ mod patch_and_growth_tests {
         assert!(!app.world_needs_full_rebuild);
         scene.seq = 5;
         scene.assets = 4;
-        let step_65k = app.update_world_for_scene(&scene, &scene::Changes::default(), &[], false, &mut t);
+        let step_65k = app.update_world_for_scene(&scene, &scene::Changes::default(), &[], false, false, false, &mut t);
         assert!(step_65k.full, "table_incompatible must trigger full rebuild even without pre-set flag");
         let world = app.world.as_ref().unwrap();
         assert_eq!(world.layers()[0].value_bytes(), 3);
@@ -6354,12 +6489,12 @@ mod patch_and_growth_tests {
             ..Default::default()
         };
         let mut t = Instant::now();
-        assert!(app.update_world_for_scene(&scene, &scene::Changes { world: true, ..Default::default() }, &[], false, &mut t).full);
+        assert!(app.update_world_for_scene(&scene, &scene::Changes { world: true, ..Default::default() }, &[], false, false, false, &mut t).full);
 
         // Growth widens 256 -> 266 while scene.assets is still 1.
         app.apply_growth_committed(1, 2, &g.without_pixels(), true, &cursor::Art::default());
         assert!(app.world_needs_full_rebuild);
-        let s1 = app.update_world_for_scene(&scene, &scene::Changes::default(), &[], false, &mut t);
+        let s1 = app.update_world_for_scene(&scene, &scene::Changes::default(), &[], false, false, false, &mut t);
         assert!(s1.full);
         assert_eq!(app.world.as_ref().unwrap().layers()[0].value_bytes(), 2);
 
@@ -6367,9 +6502,89 @@ mod patch_and_growth_tests {
         scene.seq = 2;
         scene.assets = 2;
         scene.layers[0].values[7] = 265;
-        let s2 = app.update_world_for_scene(&scene, &scene::Changes { cells: vec![(0, 7)], ..Default::default() }, &[], false, &mut t);
+        let s2 = app.update_world_for_scene(&scene, &scene::Changes { cells: vec![(0, 7)], ..Default::default() }, &[], false, false, false, &mut t);
         assert!(!s2.full && !s2.tables_changed && s2.cells_changed);
         assert_eq!(app.world.as_ref().unwrap().get(tile_render::LayerId(0), 3, 1), 265);
+    }
+
+    #[test]
+    fn free_sprite_only_prefix_unmask_skips_full_world_rebuild() {
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [4, 4] }\n\
+             [images.init]\nsource = 'strip:4:10,20,30'\n\
+             [sheets.init]\nimage = 'init'\ncell = [4, 4]\ngrid = [4, 1]\n\
+             [[layers]]\nname = 'ground'\nsets = ['init/*']\n",
+        )
+        .unwrap();
+        let (compiled_base, mut growing) = base_desc.compile_growing(&StripLoader, 2048, true).unwrap();
+        let add = "[images.ui]\nsource = 'strip:2:70,80,90'\n\
+                   [sheets.ui]\nimage = 'ui'\ncell = [4, 4]\ngrid = [2, 1]\n";
+        let g = growing.grow(&compiled_base, add, &StripLoader).unwrap();
+        let mut future = compiled_base.without_pixels();
+        assert!(future.apply_with_prefix_check(&g));
+        let future_set = future.set("ui/0").unwrap().0.raw();
+
+        let (_, display) = scene::connect();
+        let mut app = new_app(
+            ViewerConfig::default(),
+            Assets::new(Arc::new(compiled_base)),
+            display,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        app.whole_version = 1;
+        app.assets_version = 1;
+
+        let mut scene = Scene {
+            seq: 1,
+            assets: 2,
+            shape: scene::WorldShape { cols: 4, rows: 2, ..Default::default() },
+            layers: vec![scene::LayerCells { values: vec![1; 8], phases: None, offsets: None }],
+            sprites: vec![scene::FreeSprite { set: future_set, x: 10, y: 12, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut t = Instant::now();
+        // Frame 1: future_layout active, only free sprites masked (no masked map cells).
+        let (drawable, work1) = scene_prefix::refresh_drawable_scene(
+            &mut app.drawable_scene,
+            app.assets_version,
+            &app.compiled,
+            &future,
+            &scene,
+            0,
+            &scene::Changes { world: true, ..Default::default() },
+        );
+        assert!(!work1.has_masked_cells && !work1.unmasked_cells_changed);
+        let s1 = app.update_world_for_scene(
+            &drawable,
+            &scene::Changes { world: true, ..Default::default() },
+            &[],
+            true,
+            work1.unmasked_cells_changed,
+            work1.has_masked_cells,
+            &mut t,
+        );
+        assert!(s1.full);
+        assert!(app.world_had_prefix_mask && !app.world_had_masked_cells);
+        assert_eq!(app.world.as_ref().unwrap().free[0].clip, Some([0; 4]));
+
+        // Frame 2: UI growth commits -> exits future_layout -> MUST skip full TileWorld rebuild
+        // while updating world.free in place so the unmasked UI sprite appears.
+        app.apply_growth_committed(1, 2, &g.without_pixels(), true, &cursor::Art::default());
+        app.drawable_scene = None;
+        scene.seq = 1;
+        let s2 = app.update_world_for_scene(
+            &scene,
+            &scene::Changes::default(),
+            &[],
+            false,
+            false,
+            false,
+            &mut t,
+        );
+        assert!(!s2.full, "free-sprite-only unmasking must not trigger a full TileWorld rebuild");
+        assert!(s2.free_changed, "free sprites must rebuild to unmask the new UI sprite");
+        assert_eq!(app.world.as_ref().unwrap().free[0].clip, None);
+        assert_eq!(app.world.as_ref().unwrap().free[0].set.raw(), future_set);
     }
 
     #[test]

@@ -63,11 +63,12 @@ pub(crate) struct Frame {
     pub dirty: Dirty,
     pub free_changed: bool,
     pub markers: Vec<PlacedSprite>,
+    pub motions: Option<Arc<Vec<tile_render::MotionGroup>>>,
     pub cameras: Vec<Camera>,
     pub copies: Vec<ScreenCopy>,
     pub overlay_from: usize,
     pub tick: u32,
-    pub host_tick_ms: u32,
+    pub host_time: Duration,
     pub clear: [u8; 4],
     pub present: Present,
     pub patches: Vec<scene::Patch>,
@@ -104,6 +105,7 @@ pub(crate) enum Event {
         worker_prepare: Duration,
         #[allow(dead_code)]
         rendered: bool,
+        motions_active: bool,
     },
     Bitmap {
         id: u64,
@@ -113,6 +115,7 @@ pub(crate) enum Event {
         worker_prepare: Duration,
         #[allow(dead_code)]
         rendered: bool,
+        motions_active: bool,
     },
     Retry {
         id: u64,
@@ -354,6 +357,8 @@ struct Gpu {
     software: bool,
     done: Arc<AtomicBool>,
     world_version: Option<(u64, u64)>,
+    last_markers: Vec<PlacedSprite>,
+    last_motions: Arc<Vec<tile_render::MotionGroup>>,
     present_modes: Vec<wgpu::PresentMode>,
     config_revision: u64,
     instance: Option<wgpu::Instance>,
@@ -874,6 +879,8 @@ impl State {
                 software,
                 done: Arc::new(AtomicBool::new(true)),
                 world_version: None,
+                last_markers: Vec::new(),
+                last_motions: Arc::new(Vec::new()),
                 present_modes,
                 config_revision: 0,
                 instance: Some(instance),
@@ -1140,7 +1147,8 @@ impl State {
             .expect("presentation target");
         if let Some(world) = &frame.world {
             let expected = Some((frame.base, frame.previous_world_version));
-            if frame.replace_world || gpu.world_version != expected {
+            let world_replaced = frame.replace_world || gpu.world_version != expected;
+            if world_replaced {
                 gpu.renderer.set_world(&gpu.device, world);
             } else {
                 if frame.dirty != Dirty::None {
@@ -1152,8 +1160,19 @@ impl State {
                 }
             }
             gpu.world_version = Some((frame.base, frame.world_version));
-            gpu.renderer
-                .set_markers(&gpu.device, &gpu.queue, &frame.markers);
+            if world_replaced || frame.free_changed || gpu.last_markers != frame.markers {
+                gpu.renderer
+                    .set_markers(&gpu.device, &gpu.queue, &frame.markers);
+                gpu.last_markers = frame.markers.clone();
+            }
+            if let Some(motions) = &frame.motions {
+                gpu.renderer
+                    .set_motions(&gpu.device, &gpu.queue, world, motions);
+                gpu.last_motions = motions.clone();
+            } else if world_replaced && !gpu.last_motions.is_empty() {
+                gpu.renderer
+                    .set_motions(&gpu.device, &gpu.queue, world, &gpu.last_motions);
+            }
             if !frame.patches.is_empty() {
                 crate::apply_patches(
                     &mut gpu.renderer,
@@ -1163,7 +1182,7 @@ impl State {
                 );
             }
         }
-        gpu.renderer.set_host_tick_ms(frame.host_tick_ms);
+        gpu.renderer.set_host_time(frame.host_time);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let rendered = if frame.world.is_some() {
             gpu.renderer.render_layered(
@@ -1233,6 +1252,7 @@ impl State {
             gpu.queue
                 .on_submitted_work_done(move || done.store(true, Ordering::Release));
         }
+        let motions_active = frame.world.is_some() && gpu.renderer.has_active_motions(frame.host_time);
         let completion = if let Some(texture) = acquired {
             let present_started = self.profile.as_ref().map(|_| Instant::now());
             // Only here, where a commit follows: see `present_notify`.
@@ -1243,9 +1263,9 @@ impl State {
             }
             if let Some(d) = &mut self.diagnostics { d.present_enqueued += 1; }
             self.presented = true;
-            Some(Event::Presented { id: frame.id, worker_prepare, rendered })
+            Some(Event::Presented { id: frame.id, worker_prepare, rendered, motions_active })
         } else {
-            if let Some(bitmap) = &mut gpu.bitmap { bitmap.begin(frame.id, worker_prepare, rendered); }
+            if let Some(bitmap) = &mut gpu.bitmap { bitmap.begin(frame.id, worker_prepare, rendered, motions_active); }
             self.presented = true;
             None
         };
@@ -1591,6 +1611,7 @@ struct BitmapPending {
     id: u64,
     prepare: Duration,
     rendered: bool,
+    motions_active: bool,
     ready: Arc<AtomicBool>,
     result: Arc<Latest<Result<(), String>>>,
 }
@@ -1660,7 +1681,7 @@ impl BitmapTarget {
             self.target.size(),
         );
     }
-    fn begin(&mut self, id: u64, prepare: Duration, rendered: bool) {
+    fn begin(&mut self, id: u64, prepare: Duration, rendered: bool, motions_active: bool) {
         let result = Arc::new(Latest::new());
         let ready = Arc::new(AtomicBool::new(false));
         let output = result.clone();
@@ -1675,6 +1696,7 @@ impl BitmapTarget {
             id,
             prepare,
             rendered,
+            motions_active,
             ready,
             result,
         });
@@ -1717,6 +1739,7 @@ impl BitmapTarget {
             pixels,
             worker_prepare: pending.prepare,
             rendered: pending.rendered,
+            motions_active: pending.motions_active,
         });
         Ok(())
     }
@@ -1757,11 +1780,12 @@ mod tests {
             dirty: Dirty::None,
             free_changed: false,
             markers: vec![],
+            motions: None,
             cameras: vec![],
             copies: vec![],
             overlay_from: 0,
             tick: 0,
-            host_tick_ms: 0,
+            host_time: Duration::ZERO,
             clear: [24, 40, 56, 255],
             present: Present::unscaled((4, 4)),
             patches: vec![],
@@ -2123,6 +2147,8 @@ mod tests {
                         software: true,
                         done: Arc::new(AtomicBool::new(true)),
                         world_version: None,
+                        last_markers: Vec::new(),
+                        last_motions: Arc::new(Vec::new()),
                         present_modes: vec![wgpu::PresentMode::Fifo],
                         config_revision: 0,
                         instance: None,
@@ -2408,6 +2434,8 @@ mod tests {
                 software: false,
                 done: Arc::new(AtomicBool::new(true)),
                 world_version: None,
+                last_markers: Vec::new(),
+                last_motions: Arc::new(Vec::new()),
                 present_modes: vec![wgpu::PresentMode::Fifo],
                 config_revision: 0,
                 instance: None,

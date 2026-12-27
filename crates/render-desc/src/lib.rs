@@ -3280,17 +3280,17 @@ impl Description {
                 for (n, id) in &sprites {
                     names[id.0 as usize] = n.clone();
                 }
-                names
+                SpriteNames::from_vec(names)
             },
             atlas,
             sets,
             layers,
-            values,
-            names: names_map,
-            set_blend,
+            values: std::sync::Arc::new(values.into_iter().map(|(k, v)| (k, LayeredMap::from_map(v))).collect()),
+            names: LayeredMap::from_map(names_map),
+            set_blend: LayeredMap::from_map(set_blend),
             fonts,
-            palette_rows,
-            unavailable,
+            palette_rows: std::sync::Arc::new(palette_rows),
+            unavailable: std::sync::Arc::new(unavailable),
         };
         Ok(compiled)
     }
@@ -5014,7 +5014,7 @@ impl Compiled {
         let empty_blend_changed = growth.sets.iter().rev()
             .find(|(_, frames, _)| frames.is_empty())
             .is_some_and(|(_, _, blend)| *blend != old_empty_blend
-                && self.names.values().any(|&(_, id)| id == SpriteSetId::EMPTY));
+                && self.names.iter().into_iter().any(|(_, &(_, id))| id == SpriteSetId::EMPTY));
         let final_sets: HashMap<&str, bool> = growth.sets.iter()
             .map(|(name, frames, _)| (name.as_str(), frames.is_empty())).collect();
         let set_name_preserved = |name: &String| {
@@ -5093,8 +5093,12 @@ impl Compiled {
         let first = self.atlas.sprites.len();
         self.atlas.grow(&growth.atlas);
         self.sprite_names.resize(first, String::new());
-        self.sprite_names.reserve(growth.sprite_names.len());
-        self.names.reserve(growth.sprite_names.len() + growth.sets.len());
+        if !growth.sprite_names.is_empty() || !growth.sets.is_empty() {
+            self.names.prepare_write(growth.sprite_names.len() + growth.sets.len());
+        }
+        if !growth.sets.is_empty() {
+            self.set_blend.prepare_write(growth.sets.len());
+        }
         let single_segment = [GrowthSegment {
             sprite_end: growth.sprite_names.len(),
             set_end: growth.sets.len(),
@@ -5107,9 +5111,10 @@ impl Compiled {
         };
         let (mut s0, mut e0, mut l0) = (0usize, 0usize, 0usize);
         for seg in segments {
-            for (offset, name) in growth.sprite_names[s0..seg.sprite_end].iter().enumerate() {
+            let new_names = &growth.sprite_names[s0..seg.sprite_end];
+            self.sprite_names.extend_from_slice(new_names);
+            for (offset, name) in new_names.iter().enumerate() {
                 let id = SpriteId((first + s0 + offset) as u32);
-                self.sprite_names.push(name.clone());
                 if !name.is_empty() {
                     let set = self.sets.single(id);
                     let key: std::sync::Arc<str> = std::sync::Arc::from(name.as_str());
@@ -5119,10 +5124,9 @@ impl Compiled {
             for (name, frames, blend) in &growth.sets[e0..seg.set_end] {
                 let id = self.sets.add(frames);
                 // (A set replaced: the layer values that drew it draw the new one.)
-                let old_set = match self.names.get_mut(name.as_str()) {
-                    Some(entry) => {
-                        let old = entry.1;
-                        entry.1 = id;
+                let old_set = match self.names.get(name.as_str()).copied() {
+                    Some((sp, old)) => {
+                        self.names.insert(std::sync::Arc::from(name.as_str()), (sp, id));
                         Some(old)
                     }
                     None => {
@@ -5141,19 +5145,23 @@ impl Compiled {
                 }
                 self.set_blend.insert(id, *blend);
             }
-            for (i, names) in &growth.layer_values[l0..seg.layer_value_end] {
-                let Some(layer) = self.layers.get_mut(*i) else { continue };
-                if layer.palette_bits > 0 && layer.index_bits > 0 && layer.lut.len() + names.len() > 1 << layer.index_bits {
-                    log::error!("layer {}: more than {} sets, values that pick a palette change", layer.name, 1u32 << layer.index_bits);
-                    render_errors::report(render_errors::Kind::ArtDescription, &format!("layer {}: too many palette sets", layer.name), format_args!("more than {} sets", 1u32 << layer.index_bits));
-                }
-                let layer_map = self.values.entry(layer.name.clone()).or_default();
-                layer_map.reserve(names.len());
-                layer.lut.reserve(names.len());
-                for n in names {
-                    let Some((key, &(_, set))) = self.names.get_key_value(n.as_str()) else { continue };
-                    layer_map.insert(key.clone(), layer.lut.len() as u32);
-                    layer.lut.push(set);
+            let seg_layer_values = &growth.layer_values[l0..seg.layer_value_end];
+            if !seg_layer_values.is_empty() {
+                let values = std::sync::Arc::make_mut(&mut self.values);
+                for (i, names) in seg_layer_values {
+                    let Some(layer) = self.layers.get_mut(*i) else { continue };
+                    if layer.palette_bits > 0 && layer.index_bits > 0 && layer.lut.len() + names.len() > 1 << layer.index_bits {
+                        log::error!("layer {}: more than {} sets, values that pick a palette change", layer.name, 1u32 << layer.index_bits);
+                        render_errors::report(render_errors::Kind::ArtDescription, &format!("layer {}: too many palette sets", layer.name), format_args!("more than {} sets", 1u32 << layer.index_bits));
+                    }
+                    let layer_map = values.entry(layer.name.clone()).or_default();
+                    layer_map.prepare_write(names.len());
+                    layer.lut.reserve(names.len());
+                    for n in names {
+                        let Some((key, &(_, set))) = self.names.get_key_value(n.as_str()) else { continue };
+                        layer_map.insert(key.clone(), layer.lut.len() as u32);
+                        layer.lut.push(set);
+                    }
                 }
             }
             s0 = seg.sprite_end;
@@ -5161,8 +5169,354 @@ impl Compiled {
             l0 = seg.layer_value_end;
         }
         self.fonts.extend(growth.fonts.iter().cloned());
-        self.palette_rows.extend(growth.named.iter().cloned());
-        self.unavailable.extend(growth.unavailable.iter().copied());
+        if !growth.named.is_empty() {
+            std::sync::Arc::make_mut(&mut self.palette_rows).extend(growth.named.iter().cloned());
+        }
+        if !growth.unavailable.is_empty() {
+            std::sync::Arc::make_mut(&mut self.unavailable).extend(growth.unavailable.iter().copied());
+        }
+    }
+}
+
+/// Append-friendly sprite name table indexed by `SpriteId`.
+///
+/// Backed by immutable shared `Arc<Vec<String>>` chunks so
+/// [`Compiled::without_pixels`] and subsequent [`Compiled::apply`] calls share
+/// base chunks in O(1) without cloning tens of thousands of `String`s.
+#[derive(Clone, Debug, Default)]
+pub struct SpriteNames {
+    chunks: Vec<(usize, std::sync::Arc<Vec<String>>)>,
+    len: usize,
+}
+
+/// Iterator over `&String` entries in [`SpriteNames`].
+#[derive(Clone, Debug)]
+pub struct SpriteNamesIter<'a> {
+    chunks: std::slice::Iter<'a, (usize, std::sync::Arc<Vec<String>>)>,
+    current: std::slice::Iter<'a, String>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for SpriteNamesIter<'a> {
+    type Item = &'a String;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.current.next() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            let (_, next_chunk) = self.chunks.next()?;
+            self.current = next_chunk.iter();
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for SpriteNamesIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl std::iter::FusedIterator for SpriteNamesIter<'_> {}
+
+impl SpriteNames {
+    pub fn from_vec(values: Vec<String>) -> Self {
+        if values.is_empty() {
+            Self::default()
+        } else {
+            let len = values.len();
+            Self { chunks: vec![(0, std::sync::Arc::new(values))], len }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&String> {
+        if index >= self.len {
+            return None;
+        }
+        if self.chunks.len() == 1 {
+            return self.chunks[0].1.get(index);
+        }
+        let pos = self.chunks.partition_point(|(start, _)| *start <= index).checked_sub(1)?;
+        let (start, chunk) = &self.chunks[pos];
+        chunk.get(index - start)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> SpriteNamesIter<'_> {
+        SpriteNamesIter { chunks: self.chunks.iter(), current: [].iter(), remaining: self.len }
+    }
+
+    pub fn contains(&self, name: &String) -> bool {
+        self.iter().any(|s| s == name)
+    }
+
+    pub fn to_vec(&self) -> Vec<String> {
+        self.iter().cloned().collect()
+    }
+
+    pub fn push(&mut self, value: String) {
+        if let Some((_, last)) = self.chunks.last_mut() {
+            if let Some(vec) = std::sync::Arc::get_mut(last) {
+                vec.push(value);
+                self.len += 1;
+                return;
+            }
+        }
+        self.chunks.push((self.len, std::sync::Arc::new(vec![value])));
+        self.len += 1;
+    }
+
+    pub fn extend_from_slice(&mut self, slice: &[String]) {
+        if slice.is_empty() {
+            return;
+        }
+        if let Some((_, last)) = self.chunks.last_mut() {
+            if let Some(vec) = std::sync::Arc::get_mut(last) {
+                vec.extend_from_slice(slice);
+                self.len += slice.len();
+                return;
+            }
+        }
+        self.chunks.push((self.len, std::sync::Arc::new(slice.to_vec())));
+        self.len += slice.len();
+    }
+
+    pub fn resize(&mut self, new_len: usize, value: String) {
+        if new_len == self.len {
+            return;
+        }
+        if new_len > self.len {
+            let add = new_len - self.len;
+            if let Some((_, last)) = self.chunks.last_mut() {
+                if let Some(vec) = std::sync::Arc::get_mut(last) {
+                    vec.resize(vec.len() + add, value);
+                    self.len = new_len;
+                    return;
+                }
+            }
+            self.chunks.push((self.len, std::sync::Arc::new(vec![value; add])));
+            self.len = new_len;
+            return;
+        }
+        while let Some((start, last)) = self.chunks.last_mut() {
+            if *start >= new_len {
+                self.chunks.pop();
+            } else {
+                let keep = new_len - *start;
+                if keep < last.len() {
+                    std::sync::Arc::make_mut(last).truncate(keep);
+                }
+                break;
+            }
+        }
+        self.len = new_len;
+    }
+
+    pub fn starts_with(&self, prefix: &SpriteNames) -> bool {
+        if prefix.len > self.len {
+            return false;
+        }
+        let mut checked = 0usize;
+        for ((a_start, a_chunk), (b_start, b_chunk)) in self.chunks.iter().zip(&prefix.chunks) {
+            if a_start == b_start && std::sync::Arc::ptr_eq(a_chunk, b_chunk) {
+                checked = a_start + a_chunk.len();
+            } else {
+                break;
+            }
+        }
+        if checked >= prefix.len {
+            return true;
+        }
+        self.iter().skip(checked).take(prefix.len - checked).eq(prefix.iter().skip(checked))
+    }
+
+    /// Whether `self` and `other` share their base chunk allocation.
+    pub fn shares_backing_with(&self, other: &SpriteNames) -> bool {
+        self.chunks.first().zip(other.chunks.first()).is_some_and(|(a, b)| a.0 == b.0 && std::sync::Arc::ptr_eq(&a.1, &b.1))
+    }
+}
+
+impl From<Vec<String>> for SpriteNames {
+    fn from(values: Vec<String>) -> Self {
+        Self::from_vec(values)
+    }
+}
+
+impl<'a> IntoIterator for &'a SpriteNames {
+    type Item = &'a String;
+    type IntoIter = SpriteNamesIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl std::ops::Index<usize> for SpriteNames {
+    type Output = String;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("sprite_names index out of bounds")
+    }
+}
+
+impl PartialEq for SpriteNames {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.starts_with(other)
+    }
+}
+
+impl Eq for SpriteNames {}
+
+impl PartialEq<Vec<String>> for SpriteNames {
+    fn eq(&self, other: &Vec<String>) -> bool {
+        self.len == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl PartialEq<[String]> for SpriteNames {
+    fn eq(&self, other: &[String]) -> bool {
+        self.len == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+const MAX_DELTA_LAYERS: usize = 16;
+
+/// Copy-on-write layered map backed by shared `Arc<FastMap<K, V>>` layers.
+///
+/// Cloning shares every layer in O(1); subsequent writes push a small delta
+/// layer on top of shared base layers instead of deep-cloning the base map.
+#[derive(Clone, Debug)]
+pub(crate) struct LayeredMap<K, V> {
+    layers: Vec<std::sync::Arc<FastMap<K, V>>>,
+}
+
+impl<K, V> Default for LayeredMap<K, V> {
+    fn default() -> Self {
+        Self { layers: Vec::new() }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> LayeredMap<K, V> {
+    pub(crate) fn from_map(map: FastMap<K, V>) -> Self {
+        if map.is_empty() {
+            Self::default()
+        } else {
+            Self { layers: vec![std::sync::Arc::new(map)] }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        for layer in self.layers.iter().rev() {
+            if let Some(value) = layer.get(key) {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn get_key_value<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        for layer in self.layers.iter().rev() {
+            if let Some(pair) = layer.get_key_value(key) {
+                return Some(pair);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.get(key).is_some()
+    }
+
+    fn writable_top(&mut self, extra: usize) -> &mut FastMap<K, V> {
+        if self.layers.last().is_some_and(|l| std::sync::Arc::strong_count(l) == 1) {
+            let map = std::sync::Arc::get_mut(self.layers.last_mut().unwrap()).unwrap();
+            map.reserve(extra);
+            return map;
+        }
+        // Keep layers[0] (the potentially huge base map) immutable and shared,
+        // compacting only small delta layers when too many accumulate.
+        if self.layers.len() > MAX_DELTA_LAYERS {
+            let delta_cap: usize = self.layers[1..].iter().map(|l| l.len()).sum::<usize>() + extra;
+            let mut merged = FastMap::with_capacity_and_hasher(delta_cap, FastBuildHasher);
+            for layer in self.layers.drain(1..) {
+                for (k, v) in layer.iter() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            self.layers.push(std::sync::Arc::new(merged));
+        } else {
+            self.layers.push(std::sync::Arc::new(FastMap::with_capacity_and_hasher(extra, FastBuildHasher)));
+        }
+        std::sync::Arc::get_mut(self.layers.last_mut().unwrap()).unwrap()
+    }
+
+    pub(crate) fn prepare_write(&mut self, extra: usize) {
+        let _ = self.writable_top(extra);
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.writable_top(1).insert(key, value);
+    }
+
+    pub(crate) fn iter(&self) -> Vec<(&K, &V)> {
+        match self.layers.as_slice() {
+            [] => Vec::new(),
+            [only] => only.iter().collect(),
+            [base, deltas @ ..] => {
+                let mut overridden: FastSet<&K> = FastSet::default();
+                let mut out = Vec::with_capacity(base.len() + deltas.iter().map(|d| d.len()).sum::<usize>());
+                for layer in deltas.iter().rev() {
+                    for (k, v) in layer.iter() {
+                        if overridden.insert(k) {
+                            out.push((k, v));
+                        }
+                    }
+                }
+                for (k, v) in base.iter() {
+                    if !overridden.contains(k) {
+                        out.push((k, v));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub(crate) fn shares_base_with(&self, other: &Self) -> bool {
+        self.layers.first().zip(other.layers.first()).is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))
     }
 }
 
@@ -5175,19 +5529,19 @@ pub struct Compiled {
     pub sets: SpriteSets,
     pub layers: Vec<LayerSpec>,
     /// Name of every sprite, by `SpriteId`.
-    pub sprite_names: Vec<String>,
-    values: HashMap<String, FastMap<std::sync::Arc<str>, u32>>,
+    pub sprite_names: SpriteNames,
+    values: std::sync::Arc<HashMap<String, LayeredMap<std::sync::Arc<str>, u32>>>,
     /// Combined sprite-id + set-id lookup table keyed by shared `Arc<str>`.
-    names: FastMap<std::sync::Arc<str>, (Option<SpriteId>, SpriteSetId)>,
-    set_blend: FastMap<SpriteSetId, Blend>,
+    names: LayeredMap<std::sync::Arc<str>, (Option<SpriteId>, SpriteSetId)>,
+    set_blend: LayeredMap<SpriteSetId, Blend>,
     /// The font faces that loaded, by name, in the order of
     /// `TileWorld::fonts` (see [`Compiled::font`]).
     pub fonts: Vec<(String, std::sync::Arc<tile_render::gpu_text::Face>)>,
     /// The row of every palette (see [`Description::palettes`]).
-    palette_rows: HashMap<String, u32>,
+    palette_rows: std::sync::Arc<HashMap<String, u32>>,
     /// Source sprites that could not fit in the atlas. Their transparent
     /// descriptors preserve ids but must not satisfy visible-art readiness.
-    unavailable: BTreeSet<u32>,
+    unavailable: std::sync::Arc<BTreeSet<u32>>,
 }
 
 impl Compiled {
@@ -5208,7 +5562,9 @@ impl Compiled {
 
     /// A copy without the atlas pixels (sprite placements, names, sets and
     /// layers kept): what everything but the atlas upload needs, at a
-    /// fraction of the memory.
+    /// fraction of the memory. Shares immutable name and lookup `Arc` tables
+    /// so neither this call nor subsequent [`Compiled::apply`] calls deep-clone
+    /// base string tables.
     pub fn without_pixels(&self) -> Compiled {
         Compiled {
             layout: self.layout,
@@ -5232,6 +5588,18 @@ impl Compiled {
             palette_rows: self.palette_rows.clone(),
             unavailable: self.unavailable.clone(),
         }
+    }
+
+    /// Whether `self` and `other` share their underlying base metadata `Arc`
+    /// allocations (sprite names, name lookup table, and layer value maps).
+    pub fn shares_tables_with(&self, other: &Compiled) -> bool {
+        let names_ok = (self.sprite_names.is_empty() && other.sprite_names.is_empty())
+            || self.sprite_names.shares_backing_with(&other.sprite_names);
+        let lookup_ok = (self.names.layers.is_empty() && other.names.layers.is_empty())
+            || self.names.shares_base_with(&other.names);
+        let values_ok = std::sync::Arc::ptr_eq(&self.values, &other.values)
+            || self.values.iter().all(|(k, v)| other.values.get(k).is_some_and(|ov| v.layers.is_empty() || v.shares_base_with(ov)));
+        names_ok && lookup_ok && values_ok
     }
 
     /// The row of palette `name` (for a free sprite, `FreeSprite::palette`).
@@ -5280,6 +5648,7 @@ impl Compiled {
         let mut matched: Vec<(&'a str, SpriteSetId)> = self
             .names
             .iter()
+            .into_iter()
             .filter_map(|(n, &(_, id))| n.starts_with(prefix).then_some((n.as_ref(), id)))
             .collect();
         matched.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -6641,7 +7010,7 @@ mod tests {
         }
     }
 
-    fn tables(c: &Compiled) -> (Vec<String>, Vec<(u32, u32, i32, i32)>, Vec<Option<u32>>) {
+    fn tables(c: &Compiled) -> (SpriteNames, Vec<(u32, u32, i32, i32)>, Vec<Option<u32>>) {
         let sprites = c.atlas.sprites.iter().map(|s| (s.width, s.height, s.anchor_x, s.anchor_y)).collect();
         let values = ["s/0", "s/5", "anim", "bar/0", "Ring/3"].iter().map(|n| c.value("l", n)).collect();
         (c.sprite_names.clone(), sprites, values)
@@ -6906,7 +7275,7 @@ mod tests {
             tables.apply(&t);
         }
         // What was there is as it was.
-        assert_eq!(&grown.sprite_names[..before.0.len()], &before.0[..]);
+        assert!(grown.sprite_names.starts_with(&before.0));
         assert_eq!((grown.value("l", "s/3"), grown.value("l", "anim"), grown.set("anim").unwrap().0), (before.1, before.2, before.3));
         // The new sets at the end of the layers' tables.
         assert_eq!(grown.value("l", "U@one/0"), Some(6));
@@ -7716,7 +8085,7 @@ mod tests {
         for (l, o) in loaded_c.layers.iter().zip(&orig_c.layers) {
             assert_eq!((&l.name, &l.lut, l.offset, l.blend, l.pass), (&o.name, &o.lut, o.offset, o.blend, o.pass));
         }
-        for name in orig_c.names.keys() {
+        for (name, _) in orig_c.names.iter() {
             assert_eq!(loaded_c.set(name), orig_c.set(name));
         }
         // Subsequent grow works cleanly after cache restore without overwriting cached pages.
@@ -8184,5 +8553,59 @@ mod tests {
         assert_eq!(alias_s.blank & tile_render_shared::BLANK_OPAQUE, 0);
         assert_eq!((base_s.blank & 0x7F, (base_s.blank >> 8) & 0x7F), (0, 0));
         assert_ne!(base_s.blank & tile_render_shared::BLANK_OPAQUE, 0);
+    }
+
+    #[test]
+    fn without_pixels_and_growth_apply_share_base_arc_tables_and_preserve_lookups() {
+        struct FlatLoader;
+        impl ImageLoader for FlatLoader {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                Ok(vec![RgbaImage::from_fn(32, 32, |_, _| [200, 120, 40, 255])])
+            }
+        }
+        let base_toml = "grid = { layout = 'orthogonal', step = [8, 8] }\n\
+            [images.a]\nsource = 'a'\n\
+            [sheets.base]\nimage = 'a'\ncell = [8, 8]\ngrid = [4, 4]\n\
+            [[layers]]\nname = 'ground'\nsets = ['base/*', 'extra/*']\n";
+        let (base, mut growing) = Description::parse(base_toml).unwrap().compile_growing(&FlatLoader, 256, true).unwrap();
+        let copy = base.without_pixels();
+        assert!(base.shares_tables_with(&copy));
+        assert!(copy.atlas.pages.is_empty());
+        assert_eq!(base.sprite_names, copy.sprite_names);
+        for name in &base.sprite_names {
+            assert_eq!(base.sprite(name), copy.sprite(name));
+            assert_eq!(base.set(name), copy.set(name));
+        }
+
+        // Apply multiple growths to `copy` while `base` stays pinned: base Arc chunks stay shared!
+        let mut grown = copy.without_pixels();
+        let mut fresh = base.without_pixels();
+        for step in 0..20usize {
+            let add = format!(
+                "[images.i{step}]\nsource = 'i{step}'\n\
+                 [sheets.extra{step}]\nimage = 'i{step}'\ncell = [8, 8]\ngrid = [2, 1]\n\
+                 [sets.'base/0']\nframes = ['extra{step}/0']\n"
+            );
+            let growth = growing.grow(&fresh, &add, &FlatLoader).unwrap();
+            grown.apply(&growth);
+            fresh.apply(&growth);
+            assert!(base.shares_tables_with(&grown), "step {step}: base Arc tables must stay shared");
+        }
+        assert_eq!(grown.sprite_names.len(), base.sprite_names.len() + 40);
+        assert_eq!(base.sprite_names.len(), 16);
+        assert!(grown.sprite_names.starts_with(&base.sprite_names));
+        // Overridden set reflects latest growth in `grown` while `base` stays untouched.
+        assert_ne!(grown.set("base/0"), base.set("base/0"));
+        assert_eq!(grown.set("base/0"), fresh.set("base/0"));
+        let prefixed_grown: Vec<_> = grown.sets_with_prefix("base/").collect();
+        let prefixed_fresh: Vec<_> = fresh.sets_with_prefix("base/").collect();
+        assert_eq!(prefixed_grown, prefixed_fresh);
+        // Cache metadata encode/decode round-trip preserves multi-layer `Compiled` tables.
+        let encoded = cache::encode_compiled_tables(&grown, &growing);
+        let (decoded, _) = cache::decode_compiled_tables(&encoded, &FlatLoader).expect("decode tables");
+        assert_eq!(decoded.sprite_names, grown.sprite_names);
+        assert_eq!(decoded.set("base/0"), grown.set("base/0"));
+        assert_eq!(decoded.value("ground", "base/1"), grown.value("ground", "base/1"));
+        assert_eq!(decoded.sets_with_prefix("").collect::<Vec<_>>(), grown.sets_with_prefix("").collect::<Vec<_>>());
     }
 }

@@ -640,6 +640,9 @@ pub struct Frame {
     pub popup_places: Vec<(u32, ((i32, i32), (u32, u32)))>,
     /// Generic menus retain their requested scale in their opening view.
     pub menu_region: Option<[i32; 4]>,
+    /// Top inset (canvas pixels) reserved for top-right overlays (such as the
+    /// FPS counter) so queued popups sit cleanly below them.
+    pub queue_top_inset: i32,
     /// The area of the view the per-view interface (the corner's buttons,
     /// the hint in their place) shows in ([`Layout::view_area`], canvas
     /// pixels): scaled no larger than fits it and kept inside it.
@@ -2041,6 +2044,7 @@ impl Layout {
 
     /// The mouse was let go (e.g. the window lost focus).
     pub fn released(&mut self) {
+        self.queued_clear_interaction();
         self.world_order_presses_lost();
         self.last_world_pointer = None;
         self.menu_pan.cancel_drag();
@@ -2106,6 +2110,7 @@ impl Layout {
     /// no edge any more (what goes to the driver), and comes back into
     /// whichever view it enters.
     pub fn pointer_gone(&mut self) -> Vec<Input> {
+        self.queued_clear_interaction();
         self.world_order_presses_lost();
         self.last_world_pointer = None;
         self.menu_pan.cancel_drag();
@@ -4013,6 +4018,9 @@ impl Layout {
     /// The driver's interface (and its other views) at `p`, where it lies
     /// over the window (not in a pane), the parts drawn elsewhere on top.
     fn interface_at(&self, p: (i32, i32)) -> Option<Hit> {
+        if self.on_queued(p) {
+            return Some(Hit::Interface);
+        }
         // (A modal popup over the screen fitted into a pane: on top.)
         if self.modal_shown().is_some_and(|_| self.interface_shown.iter().flatten().any(|s| s.is_modal() && inside(s.rect, p))) {
             return Some(Hit::Interface);
@@ -4038,6 +4046,7 @@ impl Layout {
     /// (for the pointer thread, which cannot ask the layout).
     pub(crate) fn interface_cover(&self) -> Vec<[i32; 4]> {
         let mut out = Vec::new();
+        out.extend(self.queued_cover_rects());
         if self.modal_shown().is_some() {
             out.extend(self.interface_shown.iter().flatten().filter(|s| s.is_modal()).map(|s| s.rect));
         }
@@ -4462,6 +4471,9 @@ impl Layout {
 
     /// [`Layout::route_point`] for the pointer at `p` (not the world cursor).
     fn route_free(&self, p: (i32, i32)) -> Result<(i32, i32), Option<(i32, i32)>> {
+        if self.on_queued(p) {
+            return Err(None);
+        }
         match self.hit(p) {
             Hit::Screen => {
                 let Fit { source: [sx, sy, sw, sh], origin: (ox, oy), zoom: (n, d), .. } = self.placed_screen.ok_or(None)?;
@@ -4840,6 +4852,9 @@ impl Layout {
                     self.dragged(drag, (x, y));
                     return self.edge_change((0, 0));
                 }
+                if self.queued_motion((x, y)) {
+                    return self.edge_change((0, 0));
+                }
                 let mut out = match self.route_point((x, y)) {
                     Ok((x, y)) => vec![Input::MouseMove { x, y }],
                     Err(Some((x, y))) => vec![Input::WorldMove { x, y }],
@@ -4861,6 +4876,9 @@ impl Layout {
             }
             Input::Wheel { delta, x, y } => {
                 let (x, y) = self.held_back((x, y));
+                if !self.locked && self.on_queued((x, y)) {
+                    return vec![];
+                }
                 // (The map stays put under a popup opened at a world click.)
                 if self.click_popup_open() && (self.ctrl || self.locked || matches!(self.hit((x, y)), Hit::Main | Hit::Pane | Hit::Inset(_) | Hit::Magnifier | Hit::Beside)) {
                     return vec![];
@@ -4882,6 +4900,9 @@ impl Layout {
             Input::Scroll { dx, dy, pixels, x, y } => {
                 let (x, y) = self.held_back((x, y));
                 self.scroll_panned = false;
+                if !self.locked && self.on_queued((x, y)) {
+                    return vec![];
+                }
                 if self.ctrl || (self.click_popup_open() && (self.locked || matches!(self.hit((x, y)), Hit::Main | Hit::Pane | Hit::Inset(_) | Hit::Magnifier | Hit::Beside))) {
                     return vec![];
                 }
@@ -10464,6 +10485,9 @@ impl Layout {
         self.hud_scale = frame.hud_scale;
         self.window_pixel_scale = frame.window_pixel_scale;
         self.art_zooms = frame.art_zooms;
+        let pointer = (!self.locked && self.pointer_inside).then_some(self.pointer);
+        self.queued.adopt_presented(frame.queued, pointer);
+        self.detached.adopt_presented(frame.detached);
         // What it moved on, from where it showed it (and clicks go where
         // it is shown).
         if let Some((base, moved)) = motion {
@@ -10517,5 +10541,111 @@ mod presented_mapping_tests {
         submitted.world_scale = (3, 2);
         active.adopt_presented_mapping(submitted);
         assert_eq!(active.world_scale, (3, 2));
+    }
+
+    #[test]
+    fn adopt_presented_mapping_installs_queued_shown_and_preserves_live_click_state() {
+        use crate::scaling::QueuedShown;
+        use scene::{PointerState, QueuedPopup, Scene, View, ViewState};
+
+        let mut scene = Scene::default();
+        scene.views = vec![
+            ViewState { id: 0x1100, view: View { interface_only: true, origin: (0, 0), viewport: (300, 200), ..Default::default() }, overlay: vec![] },
+            ViewState { id: 0x1101, view: View { interface_only: true, origin: (0, 0), viewport: (300, 200), ..Default::default() }, overlay: vec![] },
+        ];
+        scene.interface.queued = vec![
+            QueuedPopup { view: 0x1100, serial: 1, button: Some([250, 160, 30, 30]) },
+            QueuedPopup { view: 0x1101, serial: 2, button: Some([250, 160, 30, 30]) },
+        ];
+
+        // Concurrent pointer movement during frame flight: `active` started empty,
+        // `submitted` presented serial 1.
+        let mut active = Layout::default();
+        active.pointer = (860, 185);
+        let mut submitted = active.clone();
+        let mut frame = Frame { view_cameras: vec![Some(0), Some(1)], ..Default::default() };
+        submitted.queued_frame(&scene, &mut frame);
+        let card1 = QueuedShown { serial: 1, view: 0x1100, rect: [600, 16, 300, 200], button: Some([850, 176, 30, 30]) };
+        submitted.set_queued_shown(vec![card1]);
+
+        active.adopt_presented_mapping(submitted);
+        assert_eq!(active.queued_shown(), &[card1], "presented queued.shown must be adopted on unchanged_input=false");
+        assert_eq!(active.queued_pointer_state(), Some((0x1100, PointerState::Hover)));
+
+        // Press down on confirm button while a new frame (still showing serial 1) is in flight.
+        let mut in_flight = active.clone();
+        let mut frame_f = Frame { view_cameras: vec![Some(0), Some(1)], ..Default::default() };
+        in_flight.queued_frame(&scene, &mut frame_f);
+        in_flight.set_queued_shown(vec![card1]);
+
+        assert_eq!(active.route(Input::MouseButton { button: Button::Left, down: true, x: 860, y: 185 }), vec![]);
+        assert_eq!(active.queued_pointer_state(), Some((0x1100, PointerState::Pressed)));
+
+        // In-flight frame presents before release: live pressed/swallowed state must survive!
+        active.adopt_presented_mapping(in_flight.clone());
+        assert_eq!(active.queued_pointer_state(), Some((0x1100, PointerState::Pressed)));
+
+        // Release confirms serial 1; an older in-flight frame still showing serial 1 must NOT resurrect serial 1.
+        assert_eq!(
+            active.route(Input::MouseButton { button: Button::Left, down: false, x: 860, y: 185 }),
+            vec![Input::CloseQueued { serial: 1 }]
+        );
+        active.adopt_presented_mapping(in_flight);
+        assert!(active.queued_shown().is_empty(), "live closing must suppress stale presented serial 1");
+
+        // Next frame presents prefetched serial 2 cleanly.
+        let mut next_frame_layout = active.clone();
+        let mut frame2 = Frame { view_cameras: vec![Some(0), Some(1)], ..Default::default() };
+        next_frame_layout.queued_frame(&scene, &mut frame2);
+        assert_eq!(frame2.view_cameras, vec![None, Some(1)]);
+        let card2 = QueuedShown { serial: 2, view: 0x1101, rect: [600, 16, 300, 200], button: Some([850, 176, 30, 30]) };
+        next_frame_layout.set_queued_shown(vec![card2]);
+        active.adopt_presented_mapping(next_frame_layout);
+        assert_eq!(active.queued_shown(), &[card2]);
+    }
+
+    #[test]
+    fn adopt_presented_mapping_installs_and_preserves_detached_boxes() {
+        use scene::{DetachedPopup, PopupAnchor, Scene, View, ViewState, WorldShape};
+
+        let mut active = Layout::default();
+        active.window = (800, 600);
+        active.world_shown = true;
+        active.main = Some(Camera::new((800, 600)));
+        active.shown = vec![(Hit::Main, Camera::new((800, 600)))];
+        active.pointer = (100, 100);
+        active.detached_press_sent(WorldPress { at: (100, 100), world: (100, 100), hit: Hit::Main, clock: 0.0 });
+
+        let scene = Scene {
+            shape: WorldShape { cols: 20, rows: 20, ..Default::default() },
+            views: vec![
+                ViewState { id: 0, view: View::default(), overlay: vec![] },
+                ViewState { id: 0x1200, view: View { interface_only: true, origin: (0, 0), viewport: (120, 80), ..Default::default() }, overlay: vec![] },
+            ],
+            interface: scene::Interface {
+                detached: vec![DetachedPopup {
+                    view: 0x1200,
+                    serial: 42,
+                    click: (100, 100),
+                    anchor: PopupAnchor { world: (100, 100), offset: (0, 0), world_scaled: false },
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut submitted = active.clone();
+        submitted.detached_update(&scene);
+        assert_eq!(submitted.detached_places().len(), 1);
+
+        // Concurrent input during frame flight -> adopt_presented_mapping installs detached box.
+        active.adopt_presented_mapping(submitted.clone());
+        assert_eq!(active.detached_places().len(), 1);
+
+        // Close live box via Escape; an older presented frame still holding serial 42 must NOT resurrect it.
+        assert!(active.detached_escape());
+        assert_eq!(active.detached.take_inputs(), vec![Input::CloseDetached { serial: 42 }]);
+        active.adopt_presented_mapping(submitted);
+        assert!(active.detached_places().is_empty(), "live closing must suppress stale presented detached box");
     }
 }

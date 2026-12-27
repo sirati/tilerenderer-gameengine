@@ -172,13 +172,57 @@ pub fn scale(window: (u32, u32), chars: usize) -> u32 {
     (1..=by_height).rev().find(|&n| render_desc::glyph_cell(n).0 * chars as u32 <= window.0 / 2).unwrap_or(1)
 }
 
+/// Largest available glyph scale in `compiled` not exceeding `n`.
+fn available_scale(compiled: &Compiled, n: u32) -> Option<u32> {
+    (1..=n.max(1)).rev().find(|n| compiled.set(&format!("Viewer@glyphs{n}/0")).is_some())
+}
+
+/// Deterministic vertical height (canvas pixels from the top edge) occupied
+/// by the top-right FPS overlay when shown, so queued popups clear it cleanly
+/// without shifting vertically as digits fluctuate.
+pub fn reserved_height(compiled: &Compiled, window: (u32, u32), software: bool, detailed: bool) -> i32 {
+    let rows = if detailed { 4 } else { 1 };
+    // Use the shortest possible FPS line length so `scale` picks the largest
+    // glyph scale `Overlay::sprites` can ever choose at this window size.
+    let min_chars = if detailed || software { 15 } else { 7 };
+    let Some(n) = available_scale(compiled, scale(window, min_chars)) else { return 0 };
+    let margin = 2 * n as i32;
+    let row_h = render_desc::glyph_cell(n).1 as i32;
+    margin + rows * row_h
+}
+
+/// Sprites for a short padded label (such as a `"1/31"` queue counter badge)
+/// anchored at `(left, top)` in `window`, drawn by screen-space `camera`
+/// using the existing `Viewer@glyphsN` sprites.
+pub fn badge_sprites(compiled: &Compiled, text: &str, left: i32, top: i32, window: (u32, u32), n: u32, camera: u32) -> Vec<PlacedSprite> {
+    let Some(n) = available_scale(compiled, n) else { return vec![] };
+    let (cw, ch) = render_desc::glyph_cell(n);
+    let chars: Vec<usize> = std::iter::once(' ')
+        .chain(text.chars())
+        .chain(std::iter::once(' '))
+        .map(|c| render_desc::GLYPHS.chars().position(|g| g == c).unwrap_or(0))
+        .collect();
+    let total_w = (cw as usize * chars.len()) as i32;
+    let x0 = left.clamp(0, (window.0 as i32 - total_w).max(0));
+    let y0 = top.clamp(0, (window.1 as i32 - ch as i32).max(0));
+    chars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &g)| {
+            let x = x0 + (i as u32 * cw) as i32;
+            let (set, _) = compiled.set(&format!("Viewer@glyphs{n}/{g}"))?;
+            Some(PlacedSprite { screen: true, view: Some(camera), ..PlacedSprite::new(set, x, y0) })
+        })
+        .collect()
+}
+
 /// The sprites of `line` at the window's top-right corner, `n` times their
 /// size (a smaller size if the description lacks it), drawn by camera
 /// `camera` (one showing the whole window 1:1). A character the glyphs
 /// lack shows as a space; none reach into the left half of the window
 /// (where a game keeps its buttons).
 pub fn line_sprites(compiled: &Compiled, line: &str, window: (u32, u32), n: u32, camera: u32) -> Vec<PlacedSprite> {
-    let Some(n) = (1..=n.max(1)).rev().find(|n| compiled.set(&format!("Viewer@glyphs{n}/0")).is_some()) else { return vec![] };
+    let Some(n) = available_scale(compiled, n) else { return vec![] };
     let (cw, _) = render_desc::glyph_cell(n);
     // A space before and after: the box's margin.
     let chars: Vec<usize> = std::iter::once(' ')
@@ -204,7 +248,7 @@ pub fn line_sprites(compiled: &Compiled, line: &str, window: (u32, u32), n: u32,
 
 fn rows_sprites(compiled: &Compiled, text: &str, window: (u32, u32), n: u32, camera: u32) -> Vec<PlacedSprite> {
     // Use the actual available scale for row spacing, just as line_sprites does.
-    let Some(n) = (1..=n.max(1)).rev().find(|n| compiled.set(&format!("Viewer@glyphs{n}/0")).is_some()) else { return vec![] };
+    let Some(n) = available_scale(compiled, n) else { return vec![] };
     let height = render_desc::glyph_cell(n).1 as i32;
     text.lines().enumerate().flat_map(|(row, line)| {
         line_sprites(compiled, line, window, n, camera).into_iter().map(move |mut sprite| {
@@ -446,6 +490,46 @@ mod tests {
         // A new window or new art: new sprites at once.
         let moved = o.sprites(&c, 1, t, (1280, 720), 3, false, false).to_vec();
         assert!(moved != last && moved.iter().all(|s| s.x >= 640));
+    }
+
+    #[test]
+    fn reserved_height_covers_actual_overlay_bottom_across_resolutions_and_modes() {
+        let mut desc = String::from("grid = { layout = \"orthogonal\", step = [8, 8] }\n");
+        for n in 1..=MAX_SCALE {
+            let (w, h) = render_desc::glyph_cell(n);
+            desc += &format!(
+                "[images.g{n}]\nsource = \"glyphs:255,255,255,255:0,0,0,176:{n}\"\n[sheets.g{n}]\nimage = \"g{n}\"\ncell = [{w}, {h}]\ngrid = [34, 1]\ngroup = \"Viewer@glyphs{n}\"\n"
+            );
+        }
+        let c = render_desc::Description::parse(&desc).unwrap().compile(&NoFiles, 256).unwrap();
+        for window in [(1280, 720), (1920, 1080), (3274, 1924), (3840, 2160)] {
+            for software in [false, true] {
+                for detailed in [false, true] {
+                    let mut overlay = Overlay::default();
+                    overlay.counter.presented(0.0);
+                    overlay.counter.presented(0.016);
+                    overlay.timings.cpu_build(0.016, 4.2);
+                    let sprites = overlay.sprites(&c, 1, 0.016, window, 0, software, detailed);
+                    assert!(!sprites.is_empty());
+                    let max_bottom = sprites
+                        .iter()
+                        .map(|s| {
+                            let id = c.sets.frame(s.set, 0).unwrap();
+                            s.y + c.atlas.sprites[id.0 as usize].height as i32
+                        })
+                        .max()
+                        .unwrap();
+                    let reserved = reserved_height(&c, window, software, detailed);
+                    assert!(
+                        reserved >= max_bottom,
+                        "window={window:?} software={software} detailed={detailed}: reserved={reserved} < max_bottom={max_bottom}"
+                    );
+                }
+            }
+        }
+        let badge = badge_sprites(&c, "2/31", 100, 200, (1920, 1080), 2, 7);
+        assert_eq!(badge.len(), 6, "space + 2/31 + space");
+        assert!(badge.iter().all(|s| s.screen && s.view == Some(7) && s.y == 200));
     }
 }
 
