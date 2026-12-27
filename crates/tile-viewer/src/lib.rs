@@ -1785,12 +1785,25 @@ struct Gpu {
     config: wgpu::SurfaceConfiguration,
     worker: render_worker::Worker,
     ready: bool,
+    visible: bool,
+    bootstrap_art_sent: (u64, u64, u64),
     config_revision: u64,
     software: bool,
     reconfigured: bool,
     present_modes: Vec<wgpu::PresentMode>,
     #[cfg(target_os = "macos")]
     bitmap: Option<presentation::CpuBitmap>,
+}
+
+/// Whether `about_to_wait` must push pending art directly to the GPU worker
+/// instead of waiting for a `RedrawRequested` event.
+///
+/// During overlapped startup (`base == 0`), the window stays hidden until the
+/// first real atlas commits (`Event::ArtCommitted { base > 0 }`). Under Vsync
+/// (`Fifo` / `AutoVsync`), Win32 does not deliver `WM_PAINT` to a hidden
+/// window, so waiting for `request_redraw()` would deadlock startup.
+fn should_bootstrap_upload_art(gpu_ready: bool, window_visible: bool, whole_version: u64) -> bool {
+    gpu_ready && (!window_visible || whole_version == 0)
 }
 
 
@@ -3723,7 +3736,7 @@ impl App {
         };
         #[cfg(target_os = "macos")]
         let bitmap_presenter = if bitmap { Some(presentation::CpuBitmap::new(window.clone())?) } else { None };
-        self.gpu = Some(Gpu { window, config, worker, ready: false, config_revision: 0, software: false, reconfigured: true,
+        self.gpu = Some(Gpu { window, config, worker, ready: false, visible: false, bootstrap_art_sent: (0, 0, 0), config_revision: 0, software: false, reconfigured: true,
             present_modes: vec![wgpu::PresentMode::Fifo], #[cfg(target_os = "macos")] bitmap: bitmap_presenter });
         self.configure_present();
         Ok(())
@@ -3923,17 +3936,14 @@ impl App {
                         gpu.present_modes = present_modes;
                         gpu.ready = true;
                         gpu.reconfigured = true;
-                        if base > 0 {
+                        if base > 0 && !gpu.visible {
                             gpu.window.set_visible(true);
+                            gpu.visible = true;
+                            gpu.window.request_redraw();
                         }
                     }
                     self.whole_version = base;
                     self.assets_version = through;
-                    if base > 0 {
-                        if let Some(gpu) = &self.gpu {
-                            gpu.window.set_visible(true);
-                        }
-                    }
                     self.assets.uploaded(base, through);
                     self.fps.timings.reset_from(self.next_frame_id);
                     self.configure_present();
@@ -3947,8 +3957,12 @@ impl App {
                     self.whole_version = base;
                     self.assets_version = through;
                     if base > 0 {
-                        if let Some(gpu) = &self.gpu {
-                            gpu.window.set_visible(true);
+                        if let Some(gpu) = &mut self.gpu {
+                            if !gpu.visible {
+                                gpu.window.set_visible(true);
+                                gpu.visible = true;
+                                gpu.window.request_redraw();
+                            }
                         }
                     }
                     self.pending_cursor_art = Some((base, (*cursor_art).clone()));
@@ -4909,6 +4923,19 @@ impl ApplicationHandler for App {
             // compositor redraw waits. Neither counts as a presentation.
             self.frame_clock.request(now);
         }
+        if self.gpu.as_ref().is_some_and(|gpu| should_bootstrap_upload_art(gpu.ready, gpu.visible, self.whole_version)) {
+            let generation = self.assets.receive().generation;
+            let latest_growth = self.assets.growths.back().map_or(generation, |(v, _)| *v);
+            let target = scene_art_target(&self.pending_scene, &self.display);
+            let key = (generation, latest_growth, target);
+            let sent = self.gpu.as_ref().map_or((0, 0, 0), |gpu| gpu.bootstrap_art_sent);
+            if generation > self.whole_version && key != sent {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.bootstrap_art_sent = key;
+                }
+                self.upload_art();
+            }
+        }
         if let Some(gpu) = &self.gpu {
             if (self.shown_scene.seq != 0 || self.display.scene().seq != 0) && ready {
                 // Without vsync a frame is drawn now: a redraw request waits
@@ -4924,7 +4951,7 @@ impl ApplicationHandler for App {
             }
         }
         let waiting_worker = self.pending_ui.is_some() || self.pending_replay.is_some()
-            || self.gpu.as_ref().is_some_and(|gpu| !gpu.ready);
+            || self.gpu.as_ref().is_some_and(|gpu| !gpu.ready || !gpu.visible);
         let flow = if waiting_worker {
             // Reply proxies and OS input wake immediately. A bounded idle
             // deadline keeps stop/timer checks alive without spinning a CPU
@@ -5020,6 +5047,15 @@ mod window_work_area_tests {
         let (fits, at) = window_placement(Size::new(1280, 800), frame, area);
         assert_eq!(fits, Size::new(1280, 678));
         assert_eq!(at, Position::new(0, 25));
+    }
+
+    #[test]
+    fn hidden_window_bootstraps_art_upload_without_redraw_event() {
+        assert!(!should_bootstrap_upload_art(false, false, 0));
+        assert!(should_bootstrap_upload_art(true, false, 0));
+        assert!(should_bootstrap_upload_art(true, false, 1));
+        assert!(should_bootstrap_upload_art(true, true, 0));
+        assert!(!should_bootstrap_upload_art(true, true, 1));
     }
 
     #[test]
