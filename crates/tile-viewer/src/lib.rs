@@ -113,7 +113,7 @@ pub struct ViewerConfig {
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { shaders: SHADERS, title: "tile-viewer".into(), application_icon: None, size: (1280, 960), fullscreen: false, clear: [0, 0, 0, 255], overhang: (0, 0, 0, 0), process_dpi_aware: true, native_thread_init: None, recording_dir: None, startup_ready_file: None, launcher_scale: None, settings_path: viewer_settings::Settings::default_path_for("tile-viewer", "TILE_VIEWER_SETTINGS"), default_settings: None, pipeline_cache_path: None, initial_atlas_reserve: (0, 0), startup_transfer_budget: 48 << 20, growth_transfer_budget: 32 << 20, extensions: extension::Extensions::default() }
+        Self { shaders: SHADERS, title: "tile-viewer".into(), application_icon: None, size: (1280, 960), fullscreen: false, clear: [0, 0, 0, 255], overhang: (0, 0, 0, 0), process_dpi_aware: true, native_thread_init: None, recording_dir: None, startup_ready_file: None, launcher_scale: None, settings_path: viewer_settings::Settings::default_path_for("tile-viewer", "TILE_VIEWER_SETTINGS"), default_settings: None, pipeline_cache_path: None, initial_atlas_reserve: (0, 0), startup_transfer_budget: 48 << 20, growth_transfer_budget: ATLAS_PART, extensions: extension::Extensions::default() }
     }
 }
 
@@ -177,6 +177,8 @@ struct Whole {
     cursor_art: Arc<cursor::Art>,
     /// Dropped once uploaded.
     compiled: Option<Arc<Compiled>>,
+    /// Differential overlay targeting `overlay.base_generation`. Dropped once uploaded.
+    overlay: Option<Arc<render_desc::CompiledOverlay>>,
     /// Atlas pages (colour, index) to make room for, given with it.
     reserve: (u32, u32),
 }
@@ -246,12 +248,22 @@ impl Assets {
     }
 
     fn publish(&self, compiled: Option<Arc<Compiled>>, generation: u64, reserve: (u32, u32)) {
+        self.publish_overlay(compiled, None, generation, reserve);
+    }
+
+    fn publish_overlay(
+        &self,
+        compiled: Option<Arc<Compiled>>,
+        overlay: Option<Arc<render_desc::CompiledOverlay>>,
+        generation: u64,
+        reserve: (u32, u32),
+    ) {
         let s = &self.0;
         let epoch = s.epochs.fetch_add(1, SeqCst) + 1;
         // The whole first: whatever is sent for its epoch afterwards finds
         // it published.
         let cursor_art = Arc::new(compiled.as_deref().map(cursor::Art::of).unwrap_or_default());
-        s.whole.publish(Whole { epoch, generation, compiled, cursor_art, reserve });
+        s.whole.publish(Whole { epoch, generation, compiled, overlay, cursor_art, reserve });
         s.latest.store(generation, SeqCst);
         s.base.store(epoch, SeqCst);
     }
@@ -296,6 +308,39 @@ impl Assets {
         self.publish(Some(compiled), generation, (pages, index_pages));
     }
 
+    /// Replaces the description by a differential [`render_desc::CompiledOverlay`]
+    /// targeting immutable base pages `0..base_pages` / `0..base_index_pages`
+    /// already resident on the GPU at `overlay.base_generation`.
+    pub fn set_overlay(&self, overlay: Arc<render_desc::CompiledOverlay>, generation: u64) {
+        self.publish_overlay(None, Some(overlay), generation, (0, 0));
+    }
+
+    /// Publishes a differential overlay replacement together with an atlas page
+    /// reservation `(pages, index_pages)`.
+    pub fn set_overlay_with_reserve(
+        &self,
+        overlay: Arc<render_desc::CompiledOverlay>,
+        generation: u64,
+        pages: u32,
+        index_pages: u32,
+    ) {
+        self.publish_overlay(None, Some(overlay), generation, (pages, index_pages));
+    }
+
+    /// Publishes a differential overlay replacement with an optional full-atlas
+    /// fallback (`fallback`) used if the GPU's active base does not match
+    /// `overlay.base_generation`.
+    pub fn set_overlay_with_fallback(
+        &self,
+        overlay: Arc<render_desc::CompiledOverlay>,
+        fallback: Option<Arc<Compiled>>,
+        generation: u64,
+        pages: u32,
+        index_pages: u32,
+    ) {
+        self.publish_overlay(fallback, Some(overlay), generation, (pages, index_pages));
+    }
+
     /// Publishes an addition and its reservation in the same update.
     pub fn grow_with_reserve(&self, growth: Arc<render_desc::Growth>, generation: u64, pages: u32, index_pages: u32) {
         self.add(Some((generation, growth)), (pages, index_pages));
@@ -318,10 +363,10 @@ impl Assets {
     /// source pixels only for that base; a newer whole keeps its own pixels.
     fn uploaded(&self, base: u64, through: u64) {
         self.0.uploaded.fetch_max(through, SeqCst);
-        let held = |w: &Whole| w.generation == base && w.compiled.is_some();
+        let held = |w: &Whole| w.generation == base && (w.compiled.is_some() || w.overlay.is_some());
         if self.0.whole.load().is_some_and(|w| held(&w)) {
             // Retried against a whole published meanwhile, which is kept.
-            self.0.whole.update(|old| old.map(|w| if held(w) { Whole { compiled: None, ..w.clone() } } else { w.clone() }));
+            self.0.whole.update(|old| old.map(|w| if held(w) { Whole { compiled: None, overlay: None, ..w.clone() } } else { w.clone() }));
         }
     }
 }
@@ -392,6 +437,15 @@ impl ArtInbox {
     fn whole(&mut self) -> (u64, Option<Arc<Compiled>>) {
         let whole = self.receive();
         (whole.generation, whole.compiled.clone())
+    }
+
+    /// The latest whole description's generation, optional full compiled atlas,
+    /// and optional differential overlay if not uploaded yet.
+    fn whole_and_overlay(
+        &mut self,
+    ) -> (u64, Option<Arc<Compiled>>, Option<Arc<render_desc::CompiledOverlay>>) {
+        let whole = self.receive();
+        (whole.generation, whole.compiled.clone(), whole.overlay.clone())
     }
 
     fn take_reserve(&mut self, generation: u64) -> Option<(u32, u32)> {
@@ -1558,6 +1612,8 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
         future_metadata: None,
         drawable_scene: None,
         world_command_version: 0,
+        world_needs_full_rebuild: true,
+        world_had_prefix_mask: false,
         pending_ui: None,
         next_frame_id: 1,
         worker_world_version: 0,
@@ -1566,7 +1622,7 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
         pending_replay: None,
         gpu: None,
         drawn_seq: 0,
-        patches: std::collections::BTreeMap::new(),
+        patches: PatchTracker::default(),
         input: input::InputState::default(),
         layout: layout::Layout::default(),
         drawn_views: Vec::new(),
@@ -1625,6 +1681,7 @@ fn new_app(config: ViewerConfig, assets: Assets, display: Display, stop: Arc<std
         show_clock: ShowClock::default(),
         map_drawn: false,
         interface: None,
+        arrange_memo: None,
         profile: profile::env_on("TILE_VIEWER_PROFILE").then(|| profile::Profile::new("viewer", Duration::from_secs(5))),
         received_seq: 0,
         constraints: constraints::Constraints::default(),
@@ -1807,6 +1864,128 @@ fn should_bootstrap_upload_art(gpu_ready: bool, window_visible: bool, whole_vers
 }
 
 
+/// Tracks dirty runtime sprite patches separately from the retained full map
+/// so static frames send `Vec::new()` (preserving 100% GPU frame reuse), while
+/// whole-atlas changes and worker retries replay retained patches cleanly.
+#[derive(Default)]
+struct PatchTracker {
+    retained: std::collections::BTreeMap<String, scene::Patch>,
+    dirty: std::collections::BTreeSet<String>,
+    delivered_whole: Option<u64>,
+    in_flight: Option<(u64, u64, Vec<String>, bool)>,
+}
+
+impl PatchTracker {
+    fn record(&mut self, patch: scene::Patch) {
+        if self.retained.get(&patch.sprite).is_some_and(|old| old == &patch) {
+            return;
+        }
+        self.dirty.insert(patch.sprite.clone());
+        self.retained.insert(patch.sprite.clone(), patch);
+    }
+
+    fn take_for_frame(&mut self, frame_id: u64, whole_version: u64, compiled: &Compiled) -> Vec<scene::Patch> {
+        let full_replay = self.delivered_whole != Some(whole_version);
+        let mut out = Vec::new();
+        let mut sent = Vec::new();
+        if full_replay {
+            let mut still_waiting = std::collections::BTreeSet::new();
+            for (name, patch) in &self.retained {
+                if compiled.sprite(name).is_some() {
+                    out.push(patch.clone());
+                    sent.push(name.clone());
+                } else {
+                    still_waiting.insert(name.clone());
+                }
+            }
+            self.dirty = still_waiting;
+            self.in_flight = Some((frame_id, whole_version, sent, true));
+        } else if !self.dirty.is_empty() {
+            let pending = std::mem::take(&mut self.dirty);
+            for name in pending {
+                if compiled.sprite(&name).is_some() {
+                    if let Some(patch) = self.retained.get(&name) {
+                        out.push(patch.clone());
+                        sent.push(name);
+                    }
+                } else if self.retained.contains_key(&name) {
+                    self.dirty.insert(name);
+                }
+            }
+            if !sent.is_empty() {
+                self.in_flight = Some((frame_id, whole_version, sent, false));
+            }
+        }
+        out
+    }
+
+    fn confirm_presented(&mut self, frame_id: u64) {
+        if let Some((fid, whole, _, _)) = self.in_flight.take() {
+            if fid == frame_id {
+                self.delivered_whole = Some(whole);
+            } else {
+                self.delivered_whole = None;
+            }
+        }
+    }
+
+    fn rollback(&mut self, frame_id: u64) {
+        if self.in_flight.as_ref().is_some_and(|(fid, _, _, _)| *fid == frame_id) {
+            let (_, _, sent, was_full) = self.in_flight.take().expect("matched");
+            if was_full {
+                self.delivered_whole = None;
+            } else {
+                self.dirty.extend(sent);
+            }
+        }
+    }
+}
+
+/// Cached output of `scaling::arrange_panned` when scene, art, plan, pre-arrange
+/// frame, and menu pan state are unchanged.
+struct ArrangeMemo {
+    scene_seq: u64,
+    whole_version: u64,
+    assets_version: u64,
+    scene_assets: u64,
+    has_future_layout: bool,
+    plan: scaling::Plan,
+    menu_pan_in: scaling::MenuPan,
+    frame_in: layout::Frame,
+    frame_out: layout::Frame,
+    menu_pan_out: scaling::MenuPan,
+    shown: scaling::Arranged,
+}
+
+type InterfaceCacheKey = (u64, u64, u64, u64, (u32, u32), bool);
+type InterfaceCacheVal = (Vec<[i32; 4]>, Option<[i32; 4]>, Option<[i32; 4]>);
+
+/// Syncs grown `sets`, `fonts`, and layer `lut` tables from `compiled` into an
+/// existing `TileWorld` in place without copying cell arrays. Returns `true`
+/// when any GPU world table changed and needs `set_world`.
+fn sync_world_tables(compiled: &Compiled, world: &mut TileWorld) -> bool {
+    let mut changed = false;
+    if !(world.sets.is_prefix_of(&compiled.sets) && compiled.sets.is_prefix_of(&world.sets)) {
+        world.sets = compiled.sets.clone();
+        changed = true;
+    }
+    if world.fonts.len() != compiled.fonts.len()
+        || world.fonts.iter().zip(&compiled.fonts).any(|(a, (_, b))| !Arc::ptr_eq(a, b))
+    {
+        world.fonts = compiled.fonts.iter().map(|(_, f)| f.clone()).collect();
+        changed = true;
+    }
+    let layer_count = compiled.layers.len().min(world.layers().len());
+    for (i, spec) in compiled.layers.iter().enumerate().take(layer_count) {
+        let layer = world.layer_mut(tile_render::LayerId(i));
+        if layer.lut != spec.lut {
+            layer.lut = spec.lut.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
 struct App {
     stop: Arc<std::sync::atomic::AtomicBool>,
     config: ViewerConfig,
@@ -1834,6 +2013,12 @@ struct App {
     future_metadata: Option<scene_prefix::Metadata>,
     drawable_scene: Option<scene_prefix::DrawableScene>,
     world_command_version: u64,
+    /// Forces a full `scene_world_arranged` rebuild on whole replacements or
+    /// non-prefix-preserving growths; stays false across append-only growths.
+    world_needs_full_rebuild: bool,
+    /// Whether the previously built `self.world` used a prefix-masked
+    /// `drawable_scene` (must rebuild when unmasked).
+    world_had_prefix_mask: bool,
     pending_ui: Option<ui_submission::PendingUi>,
     next_frame_id: u64,
     worker_world_version: u64,
@@ -1843,9 +2028,9 @@ struct App {
     gpu: Option<Gpu>,
     /// The scene version the renderer's world was built from.
     drawn_seq: u64,
-    /// The latest pixels of every patched sprite (written again into a new
-    /// atlas).
-    patches: std::collections::BTreeMap<String, scene::Patch>,
+    /// Dirty-tracked runtime sprite patches (retained for replay on new whole
+    /// atlas or worker retry; empty on static frames).
+    patches: PatchTracker,
     input: input::InputState,
     /// The viewer's own arrangement (zoom, split, insets, magnifier).
     layout: layout::Layout,
@@ -1968,9 +2153,11 @@ struct App {
     show_clock: ShowClock,
     /// Whether a scene with the world in a view was drawn yet.
     map_drawn: bool,
-    /// What the scene's interface covers (`interface_rects`), for the scene
-    /// version and art it was found for.
-    interface: Option<((u64, u64), Vec<[i32; 4]>)>,
+    /// What the scene's interface covers (`interface_rects`), named screen
+    /// content, and menu content bounds, cached across static frames.
+    interface: Option<(InterfaceCacheKey, InterfaceCacheVal)>,
+    /// Memoized `scaling::arrange_panned` result across static frames.
+    arrange_memo: Option<ArrangeMemo>,
     /// Where the time goes (`TILE_VIEWER_PROFILE=1`), logged every 5 s.
     profile: Option<profile::Profile>,
     /// The scene version last received (scenes counted for the profile).
@@ -2433,6 +2620,7 @@ const ATLAS_PART: u64 = 4 << 20;
 
 enum PendingArtPayload {
     Whole { version: u64, compiled: Arc<Compiled> },
+    Overlay { version: u64, overlay: Arc<render_desc::CompiledOverlay> },
     Growth { base: u64, version: u64, growth: Arc<render_desc::Growth> },
     Reserve { base: u64 },
 }
@@ -2440,7 +2628,7 @@ enum PendingArtPayload {
 impl PendingArtPayload {
     fn base(&self) -> u64 {
         match self {
-            Self::Whole { version, .. } => *version,
+            Self::Whole { version, .. } | Self::Overlay { version, .. } => *version,
             Self::Growth { base, .. } | Self::Reserve { base } => *base,
         }
     }
@@ -2449,6 +2637,7 @@ impl PendingArtPayload {
         use tile_render::renderer::AtlasTransferSource;
         match self {
             Self::Whole { compiled, .. } => AtlasTransferSource::Whole(&compiled.atlas),
+            Self::Overlay { overlay, .. } => AtlasTransferSource::Overlay(&overlay.overlay),
             Self::Growth { growth, .. } => AtlasTransferSource::Growth(&growth.atlas),
             Self::Reserve { .. } => AtlasTransferSource::Reserve,
         }
@@ -2763,13 +2952,15 @@ mod shown_scene_tests {
     }
 }
 
-/// A replacement is prepared independently until its complete scene can
-/// draw. Raw source pages and growths are retained for a bounded restart
-/// when old + intermediate + resized arrays cannot all fit the peak limit.
+/// A replacement (whole or differential overlay) is prepared independently
+/// until its complete scene can draw. Raw source pages and growths are retained
+/// for a bounded restart when old + intermediate + resized arrays cannot all
+/// fit the peak limit.
 struct PreparingArt {
     renderer: TileRenderer,
     base: u64,
-    whole: Arc<Compiled>,
+    whole: Option<Arc<Compiled>>,
+    overlay: Option<Arc<render_desc::CompiledOverlay>>,
     compiled: Compiled,
     through: u64,
     whole_done: bool,
@@ -2780,6 +2971,7 @@ struct PreparingArt {
     pending: Option<PendingArt>,
     failed: bool,
     obsolete: bool,
+    transfer_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     since: Instant,
     frames: u32,
 }
@@ -2792,11 +2984,33 @@ impl PreparingArt {
             whole.atlas.index_pages.len() as u32,
         );
         Self {
-            renderer: active.atlas_preparer(), base, whole, compiled, through: base,
+            renderer: active.atlas_preparer(), base, whole: Some(whole), overlay: None, compiled, through: base,
             whole_done: false, growths: Vec::new(), applied: 0, minimum_room,
             reserve: (0, 0), pending: None, failed: false, obsolete: false,
-            since: Instant::now(), frames: 0,
+            transfer_wake: None, since: Instant::now(), frames: 0,
         }
+    }
+
+    fn new_overlay(
+        active: &TileRenderer,
+        base: u64,
+        overlay: Arc<render_desc::CompiledOverlay>,
+        fallback_whole: Option<Arc<Compiled>>,
+    ) -> Result<Self, tile_render::renderer::AtlasTransferError> {
+        let renderer = active.atlas_overlay_preparer()?;
+        let compiled = overlay.compiled.without_pixels();
+        let minimum_room = (overlay.overlay.pages, overlay.overlay.index_pages);
+        Ok(Self {
+            renderer, base, whole: fallback_whole, overlay: Some(overlay), compiled, through: base,
+            whole_done: false, growths: Vec::new(), applied: 0, minimum_room,
+            reserve: (0, 0), pending: None, failed: false, obsolete: false,
+            transfer_wake: None, since: Instant::now(), frames: 0,
+        })
+    }
+
+    fn set_transfer_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.renderer.set_transfer_wake(wake.clone());
+        self.transfer_wake = Some(wake);
     }
 
     fn cancel(&mut self, queue: &wgpu::Queue) {
@@ -2805,13 +3019,54 @@ impl PreparingArt {
         self.obsolete = true;
     }
 
+    /// Falls back from a differential overlay to a full whole upload when the
+    /// active GPU atlas cannot accept the overlay cleanly (e.g. base mismatch).
+    fn fallback_to_whole(&mut self, active: &TileRenderer, queue: &wgpu::Queue) -> bool {
+        let whole = self.whole.clone().or_else(|| {
+            self.overlay.as_ref().and_then(|ov| ov.materialize_standalone().map(Arc::new))
+        });
+        let Some(whole) = whole else { return false };
+        self.renderer.cancel_atlas_transfer(queue);
+        self.renderer = active.atlas_preparer();
+        if let Some(wake) = &self.transfer_wake {
+            self.renderer.set_transfer_wake(wake.clone());
+        }
+        self.overlay = None;
+        self.compiled = whole.without_pixels();
+        self.minimum_room = (
+            whole.atlas.pages.iter().filter(|p| p.width == whole.atlas.page_size).count() as u32,
+            whole.atlas.index_pages.len() as u32,
+        );
+        self.whole = Some(whole);
+        self.whole_done = false;
+        self.through = self.base;
+        self.applied = 0;
+        self.pending = None;
+        true
+    }
+
     /// The preparer has never rendered. Once its transfer fences are done,
     /// its intermediate atlas can be released without a wait or another
     /// retained generation. Replay source references, without cloning pages.
     fn restart(&mut self, active: &TileRenderer) {
         debug_assert!(self.renderer.atlas_transfer_idle());
-        self.renderer = active.atlas_preparer();
-        self.compiled = self.whole.without_pixels();
+        if let Some(ov) = &self.overlay {
+            if let Ok(r) = active.atlas_overlay_preparer() {
+                self.renderer = r;
+                self.compiled = ov.compiled.without_pixels();
+            } else {
+                self.renderer = active.atlas_preparer();
+                let whole = self.whole.as_ref().expect("overlay restart fallback requires whole");
+                self.compiled = whole.without_pixels();
+                self.overlay = None;
+            }
+        } else {
+            self.renderer = active.atlas_preparer();
+            self.compiled = self.whole.as_ref().expect("whole present").without_pixels();
+        }
+        if let Some(wake) = &self.transfer_wake {
+            self.renderer.set_transfer_wake(wake.clone());
+        }
         self.whole_done = false;
         self.through = self.base;
         self.applied = 0;
@@ -2820,12 +3075,24 @@ impl PreparingArt {
 
     #[cfg(test)]
     fn advance(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, active_renderer: &TileRenderer, assets: &mut ArtInbox, scene_assets: u64) -> Result<(u64, bool), tile_render::renderer::AtlasTransferError> {
-        self.advance_with_budget(device, queue, active_renderer, assets, scene_assets, ATLAS_PART)
+        self.advance_with_pacing(device, queue, active_renderer, assets, scene_assets, tile_render::renderer::TransferPacing::coupled(ATLAS_PART))
     }
 
-    fn advance_with_budget(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, active_renderer: &TileRenderer, assets: &mut ArtInbox, scene_assets: u64, budget: u64) -> Result<(u64, bool), tile_render::renderer::AtlasTransferError> {
+    fn advance_with_pacing(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        active_renderer: &TileRenderer,
+        assets: &mut ArtInbox,
+        scene_assets: u64,
+        pacing: tile_render::renderer::TransferPacing,
+    ) -> Result<(u64, bool), tile_render::renderer::AtlasTransferError> {
         use tile_render::renderer::AtlasTransferError;
-        let budget = budget.max(ATLAS_PART);
+        let pacing = tile_render::renderer::TransferPacing {
+            cpu_budget: pacing.cpu_budget.max(ATLAS_PART),
+            vram_budget: pacing.vram_budget,
+        };
+        let budget = pacing.cpu_budget;
         self.renderer.poll_atlas_transfers(device);
         if self.failed || self.obsolete { return Ok((0, false)) }
         // Collect only the prefix required by the scene, never optional
@@ -2849,7 +3116,11 @@ impl PreparingArt {
         self.renderer.set_atlas_transfer_limit(remaining);
         if self.pending.is_none() {
             let payload = if !self.whole_done {
-                Some(PendingArtPayload::Whole { version: self.base, compiled: self.whole.clone() })
+                if let Some(ov) = &self.overlay {
+                    Some(PendingArtPayload::Overlay { version: self.base, overlay: ov.clone() })
+                } else {
+                    self.whole.as_ref().map(|w| PendingArtPayload::Whole { version: self.base, compiled: w.clone() })
+                }
             } else {
                 self.growths.get(self.applied).map(|(version, growth)| PendingArtPayload::Growth {
                     base: self.base, version: *version, growth: growth.clone(),
@@ -2860,7 +3131,7 @@ impl PreparingArt {
         let mut bytes = 0;
         if let Some(mut p) = self.pending.take() {
             if !p.started {
-                let minimum = if matches!(p.payload, PendingArtPayload::Whole { .. }) { self.minimum_room } else { (0, 0) };
+                let minimum = if matches!(p.payload, PendingArtPayload::Whole { .. } | PendingArtPayload::Overlay { .. }) { self.minimum_room } else { (0, 0) };
                 match self.renderer.begin_atlas_transfer_with_batch(device, p.payload.source(), minimum, p.reserve, budget) {
                     Ok(()) => {
                         p.started = true;
@@ -2869,6 +3140,15 @@ impl PreparingArt {
                     Err(AtlasTransferError::Busy) => {
                         self.pending = Some(p);
                         return Ok((0, false));
+                    }
+                    Err(AtlasTransferError::SourceMismatch | AtlasTransferError::NoAtlas)
+                        if matches!(p.payload, PendingArtPayload::Overlay { .. }) =>
+                    {
+                        if self.fallback_to_whole(active_renderer, queue) {
+                            log::info!("viewer: overlay {} fell back to whole atlas transfer", self.base);
+                            return Ok((0, false));
+                        }
+                        return Err(AtlasTransferError::SourceMismatch);
                     }
                     Err(AtlasTransferError::BudgetExceeded { .. }) if matches!(&p.payload, PendingArtPayload::Growth { growth, .. }
                         if growth.atlas.pages > self.renderer.atlas_room().0 || growth.atlas.index_pages > self.renderer.atlas_room().1) => {
@@ -2883,7 +3163,7 @@ impl PreparingArt {
             }
             p.frames += 1;
             self.frames += 1;
-            let progress = match self.renderer.advance_atlas_transfer(device, queue, p.payload.source(), budget) {
+            let progress = match self.renderer.advance_atlas_transfer_paced(device, queue, p.payload.source(), pacing) {
                 Ok(progress) => progress,
                 Err(AtlasTransferError::Invalidated) => {
                     self.renderer.cancel_atlas_transfer(queue);
@@ -2896,7 +3176,7 @@ impl PreparingArt {
             bytes = progress.bytes;
             if progress.ready && self.renderer.commit_atlas_transfer(device, queue) {
                 match p.payload {
-                    PendingArtPayload::Whole { .. } => self.whole_done = true,
+                    PendingArtPayload::Whole { .. } | PendingArtPayload::Overlay { .. } => self.whole_done = true,
                     PendingArtPayload::Growth { version, growth, .. } => {
                         self.compiled.apply(&growth);
                         self.applied += 1;
@@ -2909,7 +3189,7 @@ impl PreparingArt {
             }
         }
         self.renderer.poll_atlas_transfers(device);
-        let ready = self.whole_done && self.pending.is_none() && self.renderer.atlas_transfer_idle()
+        let ready = self.whole_done && self.pending.is_none() && self.renderer.atlas_ready_for_adoption()
             && uses_art(scene_assets, self.base, self.through);
         Ok((bytes, ready))
     }
@@ -3005,9 +3285,9 @@ mod preparation_gpu_tests {
         let old_resident = active.atlas_resident_bytes();
         let desc = std::mem::size_of_val(&whole.atlas.sprites[0]) as u64;
         let base_tables = desc + 256 * 4;
-        let final_tables = 2 * desc + 256 * 4;
+        let growth_tables = 2 * desc;
         let final_arrays = 16 * 16 * 2 * 4 + 1;
-        let remainder = final_arrays + base_tables + final_tables + tile_render::renderer::ATLAS_TRANSFER_STAGING_RESERVE_BYTES;
+        let remainder = final_arrays + base_tables + growth_tables + tile_render::renderer::ATLAS_TRANSFER_STAGING_RESERVE_BYTES;
         active.set_atlas_transfer_limit(std::num::NonZeroU64::new(old_resident + remainder).unwrap());
         let mut assets = ArtInbox::new(Assets::new(whole.clone()));
         assets.set(whole.clone(), 7);
@@ -3910,7 +4190,7 @@ impl App {
         let reserve = self.assets.reserve.filter(|(base, _, _)| *base == whole.generation).map_or((0, 0), |(_, w, h)| (w, h));
         if let Some(gpu) = &self.gpu {
             gpu.worker.art(render_worker::ArtSnapshot {
-                base: whole.generation, whole: whole.compiled.clone(),
+                base: whole.generation, whole: whole.compiled.clone(), overlay: whole.overlay.clone(),
                 growths: self.assets.growths.iter().map(|(version, growth)| (*version, growth.clone())).collect(),
                 reserve, target: scene_art_target(&self.pending_scene, &self.display),
             });
@@ -3956,6 +4236,7 @@ impl App {
                     if let Some(profile) = &mut self.profile { profile.count("committed metadata snapshots", 1); }
                     self.whole_version = base;
                     self.assets_version = through;
+                    self.world_needs_full_rebuild = true;
                     if base > 0 {
                         if let Some(gpu) = &mut self.gpu {
                             if !gpu.visible {
@@ -3969,6 +4250,24 @@ impl App {
                     self.assets.uploaded(base, through);
                     // The worker now owns these pixels. Keep metadata only
                     // in main's inbox so future bounds never wait on uploads.
+                    self.assets.growths.retain(|(version, _)| *version > through);
+                }
+                render_worker::Event::GrowthCommitted { base, through, growth, preserves_prefix, cursor_art } => {
+                    if base != self.whole_version || through <= self.assets_version { continue; }
+                    if let Some(compiled) = Arc::get_mut(&mut self.compiled) {
+                        compiled.apply(&growth);
+                    } else {
+                        let mut next = self.compiled.without_pixels();
+                        next.apply(&growth);
+                        self.compiled = Arc::new(next);
+                    }
+                    if let Some(profile) = &mut self.profile { profile.count("committed incremental growths", 1); }
+                    self.assets_version = through;
+                    if !preserves_prefix {
+                        self.world_needs_full_rebuild = true;
+                    }
+                    self.pending_cursor_art = Some((base, (*cursor_art).clone()));
+                    self.assets.uploaded(base, through);
                     self.assets.growths.retain(|(version, _)| *version > through);
                 }
                 render_worker::Event::Presented { id, worker_prepare, .. } => self.commit_ui(id, worker_prepare),
@@ -3993,6 +4292,7 @@ impl App {
                 render_worker::Event::Retry { id } => {
                     if let Some(d) = &mut self.diagnostics { d.retried += 1; }
                     self.latency.pending.remove(&id);
+                    self.patches.rollback(id);
                     if self.pending_ui.as_ref().is_some_and(|pending| pending.id == id) {
                         self.pending_ui = None;
                         self.world = None;
@@ -4059,6 +4359,7 @@ impl App {
             ui_submission::Completion::Unrelated => return,
             ui_submission::Completion::Obsolete => {
                 if let Some(d) = &mut self.diagnostics { d.obsolete += 1; }
+                self.patches.rollback(id);
                 self.world = None;
                 self.drawn_seq = 0;
                 self.world_command_version = 0;
@@ -4066,6 +4367,7 @@ impl App {
             }
             ui_submission::Completion::Presented(pending) => pending,
         };
+        self.patches.confirm_presented(id);
         let camera_receipt = pending.mapping.camera_arrival_receipt(&pending.frame);
         let unchanged_input = pending.input_revision == self.input_revision;
         let remapped_pointer = pending.mapping.activate(self, unchanged_input);
@@ -4170,7 +4472,7 @@ impl App {
         let commands_through = self.future_metadata.as_ref().filter(|m| m.base == self.whole_version && m.through == self.display.scene().assets).map_or(self.assets_version, |m| m.through.max(self.assets_version));
         retain_pending_scene(&mut self.pending_scene, &self.shown_scene, &self.display, self.assets.whole().0, self.whole_version, commands_through);
         let art_committed = self.upload_art();
-        let new_assets = art_committed || self.world_assets_version != self.assets_version;
+        let _ = art_committed;
         mark(&mut self.profile, "art transfers", &mut t);
         self.refresh_future_metadata();
         let commands_through = self.future_metadata.as_ref().filter(|m| m.base == self.whole_version && m.through == self.display.scene().assets).map_or(self.assets_version, |m| m.through.max(self.assets_version));
@@ -4179,7 +4481,7 @@ impl App {
         let mut changes = match adoption {
             Some(adoption) => {
                 for patch in adoption.patches {
-                    self.patches.insert(patch.sprite.clone(), patch);
+                    self.patches.record(patch);
                 }
                 adoption.changes
             }
@@ -4229,17 +4531,63 @@ impl App {
             self.layout.window_pixel_scale = plan.factor();
             self.layout.pointer_present = Some(plan.present);
             self.layout.frame_instant = Some(now);
-            // (What the interface covers changes with the scene only.)
-            let key = (scene.seq, self.assets_version);
-            if self.interface.as_ref().is_none_or(|(k, _)| *k != key) {
-                self.interface = Some((key, interface_rects(layout_compiled, scene)));
+            // (What the interface covers changes with the scene/art only.)
+            let iface_key: InterfaceCacheKey = (
+                scene.seq,
+                self.whole_version,
+                self.assets_version,
+                scene.assets,
+                plan.screen,
+                future_layout.is_some(),
+            );
+            if self.interface.as_ref().is_none_or(|(k, _)| *k != iface_key) {
+                let rects = interface_rects(layout_compiled, scene);
+                let screen_content = named_screen_content(layout_compiled, scene);
+                let menu_content = scaling::menu_bounds(scene, plan.screen, |s| sprite_rect(layout_compiled, s));
+                self.interface = Some((iface_key, (rects, screen_content, menu_content)));
             }
-            let rects = self.interface.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
-            self.layout.screen_content = named_screen_content(layout_compiled, scene);
+            let (rects, screen_content, menu_content) = self
+                .interface
+                .as_ref()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            self.layout.screen_content = screen_content;
+            self.layout.menu_content = menu_content;
             let mut arranged = self.layout.frame(scene, window, self.config.overhang, rects, Some(bounds));
             arranged.list_offsets = self.list_scroll.offsets();
             let compiled = layout_compiled;
-            let shown = scaling::arrange_panned(&plan, scene, &mut arranged, &mut self.layout.menu_pan, |s| sprite_rect(compiled, s));
+            let shown = if let Some(memo) = self.arrange_memo.as_ref().filter(|m| {
+                m.scene_seq == scene.seq
+                    && m.whole_version == self.whole_version
+                    && m.assets_version == self.assets_version
+                    && m.scene_assets == scene.assets
+                    && m.has_future_layout == future_layout.is_some()
+                    && m.plan == plan
+                    && m.menu_pan_in == self.layout.menu_pan
+                    && m.frame_in == arranged
+            }) {
+                arranged = memo.frame_out.clone();
+                self.layout.menu_pan = memo.menu_pan_out.clone();
+                memo.shown.clone()
+            } else {
+                let frame_in = arranged.clone();
+                let menu_pan_in = self.layout.menu_pan.clone();
+                let shown = scaling::arrange_panned(&plan, scene, &mut arranged, &mut self.layout.menu_pan, |s| sprite_rect(compiled, s));
+                self.arrange_memo = Some(ArrangeMemo {
+                    scene_seq: scene.seq,
+                    whole_version: self.whole_version,
+                    assets_version: self.assets_version,
+                    scene_assets: scene.assets,
+                    has_future_layout: future_layout.is_some(),
+                    plan,
+                    menu_pan_in,
+                    frame_in,
+                    frame_out: arranged.clone(),
+                    menu_pan_out: self.layout.menu_pan.clone(),
+                    shown: shown.clone(),
+                });
+                shown
+            };
             // The driver told where the lists are.
             for input in self.list_scroll.take_inputs() {
                 frame_input(&mut self.preparing_inputs, &self.display, input);
@@ -4292,18 +4640,28 @@ impl App {
         let scene = render_scene.as_deref().unwrap_or(scene);
         // Cells and free sprites have independent update paths. Local
         // interaction looks replace only the free sprites they affect.
+        // Append-only prefix-preserving growths keep the existing TileWorld
+        // cells intact and only sync grown sets/fonts/LUTs when the scene
+        // advances to reference them.
         let views_moved = arranged.view_cameras != self.drawn_views || self.drawn_overlay != self.built_overlay;
-        let full = new_assets || changes.world || self.world.is_none() || self.world_command_version != scene.assets;
+        let unmasking = self.world_had_prefix_mask
+            && (future_layout.is_none() || self.assets_version != self.world_assets_version);
+        let full = self.world_needs_full_rebuild || changes.world || self.world.is_none() || unmasking;
+        let command_advanced = !full && self.world_command_version != scene.assets;
+        let mut tables_changed = false;
         // (A view's own layers: slots the scene added, removed or changed.)
         let slots_changed = !full && (changes.slots || !changes.slot_cells.is_empty());
         let cells_changed = !full && (!changes.cells.is_empty() || slots_changed);
-        let free_changed = !full && (changes.sprites || changes.views || views_moved);
+        let free_changed = !full && (changes.sprites || changes.views || views_moved || command_advanced);
         if full {
             // Never clone an old pinned world merely to discard it here.
             self.world = Some(Arc::new(scene_world_arranged(&self.compiled, scene, &arranged.view_cameras, &self.drawn_overlay)));
             mark(&mut self.profile, "world build", &mut t);
-        } else if cells_changed || free_changed {
+        } else if command_advanced || cells_changed || free_changed {
             let world = Arc::make_mut(self.world.as_mut().expect("existing world"));
+            if command_advanced {
+                tables_changed = sync_world_tables(&self.compiled, world);
+            }
             if cells_changed {
                 scene_cells_changed(&self.compiled, scene, world, &changes.cells);
                 if changes.slots {
@@ -4318,6 +4676,8 @@ impl App {
                 mark(&mut self.profile, "free sprites build", &mut t);
             }
         }
+        self.world_needs_full_rebuild = false;
+        self.world_had_prefix_mask = future_layout.is_some();
         if full || free_changed {
             for (index, sprite) in Arc::make_mut(self.world.as_mut().expect("built above")).free.iter_mut().enumerate() {
                 sprite.clip = self.sprite_lifetimes.clip(index, sprite.clip);
@@ -4608,13 +4968,14 @@ impl App {
                 drawn.cameras.push(camera);
             }
         }
+        let frame_patches = self.patches.take_for_frame(id, self.whole_version, &self.compiled);
         let mut packet = render_worker::Frame {
             id, config_revision: self.gpu.as_ref().expect("initialized").config_revision, base: self.whole_version, through: self.assets_version,
             world: self.world.clone(), world_version: id, previous_world_version: self.worker_world_version,
-            replace_world: new_assets || full, dirty, free_changed: free_changed || looks_changed,
+            replace_world: full || tables_changed, dirty, free_changed: free_changed || looks_changed,
             markers: markers.clone(), cameras: drawn.cameras, copies: drawn.copies.clone(),
             overlay_from: arranged.cameras.len(), tick: scene.tick, host_tick_ms: self.started.elapsed().as_millis() as u32, clear: self.config.clear, present: drawn.present,
-            patches: self.patches.values().cloned().collect(), background, main_prepare: started.elapsed(),
+            patches: frame_patches, background, main_prepare: started.elapsed(),
         };
         self.drawn_markers = markers;
         self.drawn_cursor = cursor_sprites;
@@ -4636,6 +4997,7 @@ impl App {
             if accepted { d.accepted_world += 1; } else { d.rejected += 1; }
         }
         if !accepted {
+            self.patches.rollback(id);
             self.pending_ui = None;
             self.error = Some(ViewerError::RenderWorker("rejected a complete frame".into()));
             render_errors::report(render_errors::Kind::RenderWorker, "a complete frame", format_args!("frame {id}"));
@@ -5381,6 +5743,107 @@ mod rejected_snapshot_recovery_tests {
         assert_eq!(adopted.changes.cells, [(0, 2)]);
         assert_eq!(shown.layers[0].values.as_ptr(), cells);
         assert_eq!(*shown, *display.scene());
+    }
+}
+
+#[cfg(test)]
+mod patch_and_growth_tests {
+    use super::*;
+
+    struct SolidLoader;
+    impl render_desc::ImageLoader for SolidLoader {
+        fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+            Ok(vec![RgbaImage::from_fn(8, 8, |_, _| [10, 20, 30, 255])])
+        }
+    }
+
+    #[test]
+    fn patch_tracker_sends_empty_on_static_frames_and_replays_on_whole_change_or_retry() {
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [8, 8] }\n\
+             [images.a]\nsource = 'a'\n\
+             [sheets.minimap]\nimage = 'a'\ncell = [4, 4]\ngrid = [1, 1]\n",
+        )
+        .unwrap();
+        let (mut compiled, mut growing) = base_desc.compile_growing(&SolidLoader, 64, true).unwrap();
+        let mut tracker = PatchTracker::default();
+
+        let p1 = scene::Patch { sprite: "minimap/0".into(), width: 4, height: 4, rgba: vec![1; 64] };
+        let p_future = scene::Patch { sprite: "later/0".into(), width: 4, height: 4, rgba: vec![2; 64] };
+        tracker.record(p1.clone());
+        tracker.record(p_future.clone());
+
+        // Frame 1 on whole 1 sends minimap/0 (later/0 waits in dirty until growth defines it).
+        let sent1 = tracker.take_for_frame(1, 1, &compiled);
+        assert_eq!(sent1, vec![p1.clone()]);
+        // Simulate Retry on frame 1 -> rollback must re-send p1 on frame 2!
+        tracker.rollback(1);
+        let sent2 = tracker.take_for_frame(2, 1, &compiled);
+        assert_eq!(sent2, vec![p1.clone()]);
+        tracker.confirm_presented(2);
+
+        // Static frame 3 (and identical re-record of p1) sends ZERO patches!
+        tracker.record(p1.clone());
+        assert!(tracker.take_for_frame(3, 1, &compiled).is_empty());
+
+        // Mutating p1 sends ONLY the changed patch, and frame 5 returns to empty!
+        let p1_v2 = scene::Patch { rgba: vec![9; 64], ..p1.clone() };
+        tracker.record(p1_v2.clone());
+        let sent4 = tracker.take_for_frame(4, 1, &compiled);
+        assert_eq!(sent4, vec![p1_v2.clone()]);
+        tracker.confirm_presented(4);
+        assert!(tracker.take_for_frame(5, 1, &compiled).is_empty());
+
+        // Growth adding `later/0` delivers ONLY the waiting patch!
+        let add = "[images.b]\nsource = 'b'\n[sheets.later]\nimage = 'b'\ncell = [4, 4]\ngrid = [1, 1]\n";
+        let gr = growing.grow(&compiled, add, &SolidLoader).unwrap();
+        compiled.apply(&gr);
+        let sent6 = tracker.take_for_frame(6, 1, &compiled);
+        assert_eq!(sent6, vec![p_future.clone()]);
+        tracker.confirm_presented(6);
+        assert!(tracker.take_for_frame(7, 1, &compiled).is_empty());
+
+        // New whole_version (2) replays ALL retained patches!
+        let sent8 = tracker.take_for_frame(8, 2, &compiled);
+        assert_eq!(sent8.len(), 2);
+        assert!(sent8.contains(&p1_v2) && sent8.contains(&p_future));
+        tracker.confirm_presented(8);
+        assert!(tracker.take_for_frame(9, 2, &compiled).is_empty());
+    }
+
+    #[test]
+    fn incremental_growth_updates_compiled_and_world_tables_in_place_without_full_rebuild() {
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [8, 8] }\n\
+             [images.a]\nsource = 'a'\n\
+             [sheets.base]\nimage = 'a'\ncell = [8, 8]\ngrid = [1, 1]\n\
+             [[layers]]\nname = 'terrain'\nsets = ['base/*', 'extra/*']\n",
+        )
+        .unwrap();
+        let (compiled_full, mut growing) = base_desc.compile_growing(&SolidLoader, 64, true).unwrap();
+        let add = "[images.b]\nsource = 'b'\n[sheets.extra]\nimage = 'b'\ncell = [8, 8]\ngrid = [1, 1]\n";
+        let growth = growing.grow(&compiled_full, add, &SolidLoader).unwrap();
+
+        let mut compiled = Arc::new(compiled_full.without_pixels());
+        let ptr_before = Arc::as_ptr(&compiled);
+        let scene = Scene {
+            shape: scene::WorldShape { cols: 4, rows: 4, ..Default::default() },
+            layers: vec![scene::LayerCells { values: vec![1; 16], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut world = scene_world(&compiled, &scene);
+        // Apply growth metadata in place on exclusively-owned Arc<Compiled> (no deep clone).
+        assert_eq!(Arc::strong_count(&compiled), 1);
+        let preserves = Arc::get_mut(&mut compiled)
+            .expect("exclusively-owned Compiled must mutate in place")
+            .apply_with_prefix_check(&growth.without_pixels());
+        assert!(preserves);
+        assert_eq!(Arc::as_ptr(&compiled), ptr_before, "exclusively-owned Compiled must mutate in place");
+        // Sync grown sets/LUT into existing TileWorld without rebuilding cells.
+        assert!(sync_world_tables(&compiled, &mut world));
+        assert!(!sync_world_tables(&compiled, &mut world), "second sync is a no-op");
+        assert!(world.sets.is_prefix_of(&compiled.sets) && compiled.sets.is_prefix_of(&world.sets));
+        assert_eq!(world.layers()[0].lut, compiled.layers[0].lut);
     }
 }
 

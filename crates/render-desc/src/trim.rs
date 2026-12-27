@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tile_render::{AtlasGrowth, BlitPixels, IndexImage, RgbaImage};
+use tile_render::{Atlas, AtlasGrowth, AtlasOverlay, Blit, BlitPixels, IndexImage, RgbaImage};
 use tile_render_shared::SpriteDesc;
 
 #[derive(Copy, Clone)]
@@ -17,6 +17,10 @@ struct PaletteTable<'a> {
 }
 
 impl<'a> PaletteTable<'a> {
+    fn single(base: &'a [u32]) -> Self {
+        Self { base, extra: &[] }
+    }
+
     fn pair(base: &'a [u32], extra: &'a [u32]) -> Self {
         Self { base, extra }
     }
@@ -338,42 +342,90 @@ fn margins_fast(
             return (0, 0);
         };
         let stride = page.width as usize;
-        let x0 = x0 as usize;
+        let x0_u = x0 as usize;
         let wu = w as usize;
-        for y in 0..h {
-            let start = (y0 + y) as usize * stride + x0;
-            let row = &page.pixels[start..start + wu];
-            let Some(first) = find_first_rgba(row) else {
+        if s.sampling == tile_render_shared::SAMPLING_SUBPIXEL_DUAL_MASK {
+            let (dx, dy) = tile_render_shared::subpixel_dual_mask_offset(s);
+            let light_in_bounds = x0.checked_add(dx).and_then(|v| v.checked_add(w)).is_some_and(|e| e <= page.width)
+                && y0.checked_add(dy).and_then(|v| v.checked_add(h)).is_some_and(|e| e <= page.height);
+            if !light_in_bounds {
+                return (0, 0);
+            }
+            let lx0 = (x0 + dx) as usize;
+            let ly0 = y0 + dy;
+            for y in 0..h {
+                let d_start = (y0 + y) as usize * stride + x0_u;
+                let l_start = (ly0 + y) as usize * stride + lx0;
+                let d_row = &page.pixels[d_start..d_start + wu];
+                let l_row = &page.pixels[l_start..l_start + wu];
+                let Some(first) = (0..wu).find(|&x| {
+                    let (d, l) = (d_row[x], l_row[x]);
+                    (d[0] | d[1] | d[2] | l[0] | l[1] | l[2]) != 0
+                }) else {
+                    opaque = false;
+                    continue;
+                };
+                let last = (first..wu)
+                    .rev()
+                    .find(|&x| {
+                        let (d, l) = (d_row[x], l_row[x]);
+                        (d[0] | d[1] | d[2] | l[0] | l[1] | l[2]) != 0
+                    })
+                    .unwrap();
+                let (first_x, last_x) = (first as u32, last as u32);
+                if top == h {
+                    top = y;
+                }
+                bottom_y = y;
+                if first_x < min_x {
+                    min_x = first_x;
+                }
+                if last_x > max_x {
+                    max_x = last_x;
+                }
+                c[0] = c[0].min(first_x + 2 * y + 1);
+                c[1] = c[1].min(w - last_x + 2 * y);
+                c[2] = c[2].min(w - last_x + 2 * h - 2 * y - 2);
+                c[3] = c[3].min(first_x + 2 * h - 2 * y - 1);
                 opaque = false;
-                continue;
-            };
-            let last = find_last_rgba(row, first);
-            let (first_x, last_x) = (first as u32, last as u32);
-            if top == h {
-                top = y;
+                binary = false;
             }
-            bottom_y = y;
-            if first_x < min_x {
-                min_x = first_x;
-            }
-            if last_x > max_x {
-                max_x = last_x;
-            }
-            c[0] = c[0].min(first_x + 2 * y + 1);
-            c[1] = c[1].min(w - last_x + 2 * y);
-            c[2] = c[2].min(w - last_x + 2 * h - 2 * y - 2);
-            c[3] = c[3].min(first_x + 2 * h - 2 * y - 1);
-            if first_x > 0 || last_x + 1 < w {
-                opaque = false;
-            }
-            if binary || opaque {
-                for px in &row[first..=last] {
-                    let a = px[3];
-                    if a != 255 {
-                        opaque = false;
-                        if a != 0 {
-                            binary = false;
-                            break;
+        } else {
+            for y in 0..h {
+                let start = (y0 + y) as usize * stride + x0_u;
+                let row = &page.pixels[start..start + wu];
+                let Some(first) = find_first_rgba(row) else {
+                    opaque = false;
+                    continue;
+                };
+                let last = find_last_rgba(row, first);
+                let (first_x, last_x) = (first as u32, last as u32);
+                if top == h {
+                    top = y;
+                }
+                bottom_y = y;
+                if first_x < min_x {
+                    min_x = first_x;
+                }
+                if last_x > max_x {
+                    max_x = last_x;
+                }
+                c[0] = c[0].min(first_x + 2 * y + 1);
+                c[1] = c[1].min(w - last_x + 2 * y);
+                c[2] = c[2].min(w - last_x + 2 * h - 2 * y - 2);
+                c[3] = c[3].min(first_x + 2 * h - 2 * y - 1);
+                if first_x > 0 || last_x + 1 < w {
+                    opaque = false;
+                }
+                if binary || opaque {
+                    for px in &row[first..=last] {
+                        let a = px[3];
+                        if a != 255 {
+                            opaque = false;
+                            if a != 0 {
+                                binary = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -511,32 +563,124 @@ impl BlitPageIndex {
     }
 }
 
-/// Bit-exact parallel SWAR replacement for `AtlasGrowth::trim_blank`.
+/// Trims an [`AtlasGrowth`] using Wave 2A's parallel SWAR `AtlasGrowth::trim_blank`
+/// when `max_threads > 1`, or strictly single-threaded SWAR with zero thread
+/// spawns when `max_threads <= 1`.
 pub(crate) fn trim_growth_blank(
     atlas: &mut AtlasGrowth,
     base_palettes: &[u32],
     named_palettes: u32,
+    max_threads: usize,
 ) {
     if atlas.sprites.is_empty() || atlas.blits.is_empty() {
         return;
     }
+    if max_threads > 1 {
+        atlas.trim_blank(base_palettes, named_palettes);
+        return;
+    }
     let table = PaletteTable::pair(base_palettes, &atlas.palettes);
+    trim_blits_with_threads(&mut atlas.sprites, &atlas.blits, table, named_palettes, false, 1);
+}
+
+/// Trims a full [`Atlas`] using Wave 2A's parallel SWAR `Atlas::trim_blank` when
+/// `max_threads > 1`, or strictly single-threaded SWAR when `max_threads <= 1`.
+pub(crate) fn trim_atlas_blank(atlas: &mut Atlas, max_threads: usize) {
+    if atlas.sprites.is_empty() || (atlas.pages.is_empty() && atlas.index_pages.is_empty()) {
+        return;
+    }
+    if max_threads > 1 {
+        atlas.trim_blank();
+        return;
+    }
+    let table = PaletteTable::single(&atlas.palettes);
+    let named = table.named_alpha(atlas.named_palettes);
+    let mut found: HashMap<[u32; 10], usize> = HashMap::with_capacity(atlas.sprites.len());
+    let mut unique: Vec<SpriteDesc> = Vec::with_capacity(atlas.sprites.len());
+    let mut map: Vec<usize> = Vec::with_capacity(atlas.sprites.len());
+    let mut luts: HashMap<(u32, u32), PaletteLut> = HashMap::new();
+    for &s in &atlas.sprites {
+        let (ds, dx, dy) = if s.sampling == tile_render_shared::SAMPLING_SUBPIXEL_DUAL_MASK {
+            (s.sampling, s.sampling_origin_x, s.sampling_origin_y)
+        } else {
+            (0, 0, 0)
+        };
+        let key = [s.page, s.atlas_x, s.atlas_y, s.width, s.height, s.palette, s.remap, ds, dx, dy];
+        let idx = *found.entry(key).or_insert_with(|| {
+            if s.palette != 0 {
+                luts.entry((s.palette, s.remap)).or_insert_with(|| {
+                    table
+                        .row(s.palette)
+                        .map_or_else(PaletteLut::invalid, |entries| PaletteLut::new(&entries, &named, s.remap))
+                });
+            }
+            let id = unique.len();
+            unique.push(s);
+            id
+        });
+        map.push(idx);
+    }
+    let results: Vec<(u32, u32)> = unique
+        .iter()
+        .map(|s| {
+            let rgba = atlas.pages.get(s.page as usize).map(|p| (p, s.atlas_x, s.atlas_y));
+            let index = atlas.index_pages.get(s.page as usize).map(|p| (p, s.atlas_x, s.atlas_y));
+            let lut = if s.palette != 0 { luts.get(&(s.palette, s.remap)) } else { None };
+            margins_fast(s, lut, rgba, index)
+        })
+        .collect();
+    for (s, idx) in atlas.sprites.iter_mut().zip(map) {
+        (s.blank, s.cuts) = results[idx];
+    }
+}
+
+/// Trims an [`AtlasOverlay`] using Wave 2A's parallel `AtlasOverlay::trim_blank`
+/// when `max_threads > 1`, or strictly single-threaded SWAR when `max_threads <= 1`.
+pub(crate) fn trim_overlay_blank(overlay: &mut AtlasOverlay, max_threads: usize) {
+    if overlay.sprites.is_empty() || overlay.blits.is_empty() {
+        return;
+    }
+    if max_threads > 1 {
+        overlay.trim_blank();
+        return;
+    }
+    let table = PaletteTable::single(&overlay.palettes);
+    trim_blits_with_threads(&mut overlay.sprites, &overlay.blits, table, overlay.named_palettes, true, 1);
+}
+
+fn trim_blits_with_threads(
+    sprites: &mut [SpriteDesc],
+    blits: &[Blit],
+    table: PaletteTable<'_>,
+    named_palettes: u32,
+    preserve_unmatched: bool,
+    max_threads: usize,
+) {
+    if sprites.is_empty() || blits.is_empty() {
+        return;
+    }
     let named = table.named_alpha(named_palettes);
 
-    let mut exact: HashMap<(bool, u32, u32, u32), usize> = HashMap::with_capacity(atlas.blits.len());
-    for (idx, b) in atlas.blits.iter().enumerate() {
+    let mut exact: HashMap<(bool, u32, u32, u32), usize> = HashMap::with_capacity(blits.len());
+    for (idx, b) in blits.iter().enumerate() {
         let is_rgba = matches!(b.pixels, BlitPixels::Rgba(_));
         exact.entry((is_rgba, b.page, b.x, b.y)).or_insert(idx);
     }
 
-    let mut found: HashMap<[u32; 7], usize> = HashMap::with_capacity(atlas.sprites.len());
-    let mut unique: Vec<(SpriteDesc, Option<usize>)> = Vec::with_capacity(atlas.sprites.len());
-    let mut map: Vec<usize> = Vec::with_capacity(atlas.sprites.len());
+    let mut found: HashMap<[u32; 10], usize> = HashMap::with_capacity(sprites.len());
+    let mut unique: Vec<(SpriteDesc, Option<usize>)> = Vec::with_capacity(sprites.len());
+    let mut map: Vec<usize> = Vec::with_capacity(sprites.len());
     let mut luts: HashMap<(u32, u32), PaletteLut> = HashMap::new();
     let mut any_miss = false;
 
-    for &s in &atlas.sprites {
-        let key = [s.page, s.atlas_x, s.atlas_y, s.width, s.height, s.palette, s.remap];
+    for &s in sprites.iter() {
+        let (ds, dx, dy) = if s.sampling == tile_render_shared::SAMPLING_SUBPIXEL_DUAL_MASK {
+            let (dx, dy) = tile_render_shared::subpixel_dual_mask_offset(&s);
+            (s.sampling, dx, dy)
+        } else {
+            (0, 0, 0)
+        };
+        let key = [s.page, s.atlas_x, s.atlas_y, s.width, s.height, s.palette, s.remap, ds, dx, dy];
         let idx = *found.entry(key).or_insert_with(|| {
             if s.palette != 0 {
                 luts.entry((s.palette, s.remap)).or_insert_with(|| {
@@ -546,15 +690,17 @@ pub(crate) fn trim_growth_blank(
                 });
             }
             let is_rgba = s.palette == 0;
+            let req_w = s.width.saturating_add(dx);
+            let req_h = s.height.saturating_add(dy);
             let exact_hit = exact
                 .get(&(is_rgba, s.page, s.atlas_x, s.atlas_y))
                 .copied()
                 .filter(|&i| {
-                    let (bw, bh) = match &atlas.blits[i].pixels {
+                    let (bw, bh) = match &blits[i].pixels {
                         BlitPixels::Rgba(img) => (img.width, img.height),
                         BlitPixels::Index(img) => (img.width, img.height),
                     };
-                    s.width <= bw && s.height <= bh
+                    req_w <= bw && req_h <= bh
                 });
             if exact_hit.is_none() {
                 any_miss = true;
@@ -568,7 +714,7 @@ pub(crate) fn trim_growth_blank(
 
     if any_miss {
         let mut by_page_raw: HashMap<(bool, u32), Vec<(u32, u32, u32, u32, usize)>> = HashMap::new();
-        for (idx, b) in atlas.blits.iter().enumerate() {
+        for (idx, b) in blits.iter().enumerate() {
             let (is_rgba, bw, bh) = match &b.pixels {
                 BlitPixels::Rgba(i) => (true, i.width, i.height),
                 BlitPixels::Index(i) => (false, i.width, i.height),
@@ -593,83 +739,87 @@ pub(crate) fn trim_growth_blank(
             .collect();
         for (s, hit) in &mut unique {
             if hit.is_none() {
+                let (dx, dy) = if s.sampling == tile_render_shared::SAMPLING_SUBPIXEL_DUAL_MASK {
+                    tile_render_shared::subpixel_dual_mask_offset(s)
+                } else {
+                    (0, 0)
+                };
                 *hit = by_page
                     .get(&(s.palette == 0, s.page))
-                    .and_then(|p| p.find(s.atlas_x, s.atlas_y, s.width, s.height));
+                    .and_then(|p| p.find(s.atlas_x, s.atlas_y, s.width.saturating_add(dx), s.height.saturating_add(dy)));
             }
         }
     }
 
-    let blits = &atlas.blits;
-    let eval = |(s, blit_idx): &(SpriteDesc, Option<usize>)| -> (u32, u32) {
+    let eval = |(s, blit_idx): &(SpriteDesc, Option<usize>)| -> Option<(u32, u32)> {
+        let b = blit_idx.map(|i| &blits[i])?;
         let is_rgba = s.palette == 0;
-        let (rgba, index) = match blit_idx.map(|i| &blits[i]) {
-            Some(b) => match &b.pixels {
-                BlitPixels::Rgba(i) if is_rgba => (Some((i, s.atlas_x - b.x, s.atlas_y - b.y)), None),
-                BlitPixels::Index(i) if !is_rgba => (None, Some((i, s.atlas_x - b.x, s.atlas_y - b.y))),
-                _ => (None, None),
-            },
-            None => (None, None),
+        let (rgba, index) = match &b.pixels {
+            BlitPixels::Rgba(i) if is_rgba => (Some((i, s.atlas_x - b.x, s.atlas_y - b.y)), None),
+            BlitPixels::Index(i) if !is_rgba => (None, Some((i, s.atlas_x - b.x, s.atlas_y - b.y))),
+            _ => (None, None),
         };
         let lut = if !is_rgba { luts.get(&(s.palette, s.remap)) } else { None };
-        margins_fast(s, lut, rgba, index)
+        Some(margins_fast(s, lut, rgba, index))
     };
 
-    let results: Vec<(u32, u32)> = if unique.len() < 64 {
-        unique.iter().map(eval).collect()
+    let threads = if max_threads <= 1 || unique.len() < 64 {
+        1
     } else {
-        let threads = std::thread::available_parallelism()
+        std::thread::available_parallelism()
             .map_or(1, |n| n.get())
+            .min(max_threads)
             .min(16)
             .min(unique.len() / 32)
-            .max(1);
-        if threads <= 1 {
-            unique.iter().map(eval).collect()
-        } else {
-            let mut out = vec![(0u32, 0u32); unique.len()];
-            // Dynamic batch stealing (64 sprites per batch) for load balance
-            // across wildly varying sprite sizes (e.g. 8x12 glyphs vs 240x240 units),
-            // returning per-worker vectors with zero locks.
-            let batch = 64usize;
-            let n_batches = unique.len().div_ceil(batch);
-            let next = AtomicUsize::new(0);
-            let unique_ref = &unique;
-            let partials: Vec<Vec<(usize, Vec<(u32, u32)>)>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for _ in 0..threads {
-                    let next = &next;
-                    let eval = &eval;
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let bi = next.fetch_add(1, Ordering::Relaxed);
-                            if bi >= n_batches {
-                                break;
-                            }
-                            let start = bi * batch;
-                            let end = (start + batch).min(unique_ref.len());
-                            let mut vals = Vec::with_capacity(end - start);
-                            for item in &unique_ref[start..end] {
-                                vals.push(eval(item));
-                            }
-                            local.push((start, vals));
+            .max(1)
+    };
+    let results: Vec<Option<(u32, u32)>> = if threads <= 1 {
+        unique.iter().map(eval).collect()
+    } else {
+        let mut out = vec![None; unique.len()];
+        let batch = 64usize;
+        let n_batches = unique.len().div_ceil(batch);
+        let next = AtomicUsize::new(0);
+        let unique_ref = &unique;
+        let partials: Vec<Vec<(usize, Vec<Option<(u32, u32)>>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let next = &next;
+                let eval = &eval;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let bi = next.fetch_add(1, Ordering::Relaxed);
+                        if bi >= n_batches {
+                            break;
                         }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for local in partials {
-                for (start, vals) in local {
-                    out[start..start + vals.len()].copy_from_slice(&vals);
-                }
+                        let start = bi * batch;
+                        let end = (start + batch).min(unique_ref.len());
+                        let mut vals = Vec::with_capacity(end - start);
+                        for item in &unique_ref[start..end] {
+                            vals.push(eval(item));
+                        }
+                        local.push((start, vals));
+                    }
+                    local
+                }));
             }
-            out
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for local in partials {
+            for (start, vals) in local {
+                out[start..start + vals.len()].copy_from_slice(&vals);
+            }
         }
+        out
     };
 
-    for (s, idx) in atlas.sprites.iter_mut().zip(map) {
-        (s.blank, s.cuts) = results[idx];
+    for (s, idx) in sprites.iter_mut().zip(map) {
+        if let Some((blank, cuts)) = results[idx] {
+            (s.blank, s.cuts) = (blank, cuts);
+        } else if !preserve_unmatched {
+            (s.blank, s.cuts) = (0, 0);
+        }
     }
 }
 
@@ -733,8 +883,11 @@ mod tests {
         };
         let mut ref_g = g.clone();
         ref_g.trim_blank(&pal, 1);
-        let mut fast_g = g;
-        trim_growth_blank(&mut fast_g, &pal, 1);
+        let mut fast_g = g.clone();
+        trim_growth_blank(&mut fast_g, &pal, 1, 1);
         assert_eq!(fast_g.sprites, ref_g.sprites);
+        let mut par_g = g;
+        trim_growth_blank(&mut par_g, &pal, 1, 4);
+        assert_eq!(par_g.sprites, ref_g.sprites);
     }
 }

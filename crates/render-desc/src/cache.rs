@@ -28,15 +28,23 @@ use tile_render::{
 use tile_render_shared::SpriteDesc;
 
 use crate::{
-    fallback_font, AlphaTexels, Compiled, FastBuildHasher, FastMap, FastSet, GridDesc, Growing,
-    Growth, ImageLoader, LayoutDesc, TexelKey,
+    default_threads, effective_threads, fallback_font, AlphaTexels, BaseSheetEntry, Compiled,
+    FastBuildHasher, FastMap, FastSet, GridDesc, Growing, Growth, GrowthSegment, ImageLoader,
+    LayoutDesc, TexelKey,
 };
 
 const MAGIC: &[u8; 8] = b"RDCACHE2";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 const GROWTH_MAGIC: &[u8; 8] = b"RDGROW01";
-const GROWTH_VERSION: u32 = 2;
+const GROWTH_VERSION: u32 = 3;
+
+const TABLES_COMPILED_MAGIC: &[u8; 8] = b"RDTBLC01";
+const TABLES_GROWTH_MAGIC: &[u8; 8] = b"RDTBLG01";
+const TABLES_VERSION: u32 = 1;
+
+const SOURCE_MAGIC: &[u8; 8] = b"RDSRC01\0";
+const SOURCE_VERSION: u32 = 1;
 
 /// Independent compression / verification chunk size (256 KiB for fine-grained
 /// 16-core load balance).
@@ -126,16 +134,17 @@ pub(crate) fn fast_hash64_chunk(seed: u64, bytes: &[u8]) -> u64 {
 /// Parallel integrity hash over arbitrarily large slices; matches
 /// `fast_hash64_chunk` for inputs `<= BLOCK_RAW_SIZE`.
 pub(crate) fn fast_hash64(bytes: &[u8]) -> u64 {
+    fast_hash64_with_threads(bytes, default_threads())
+}
+
+/// Like [`fast_hash64`], bounding worker threads (`<= 1` spawns zero threads).
+pub(crate) fn fast_hash64_with_threads(bytes: &[u8], max_threads: usize) -> u64 {
     const SEED: u64 = 0xCBF2_9CE4_8422_2325;
     if bytes.len() <= BLOCK_RAW_SIZE {
         return fast_hash64_chunk(SEED, bytes);
     }
     let blocks: Vec<&[u8]> = bytes.chunks(BLOCK_RAW_SIZE).collect();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16)
-        .min(blocks.len())
-        .max(1);
+    let threads = effective_threads(max_threads).min(16).min(blocks.len()).max(1);
     if threads <= 1 {
         let mut acc = SEED;
         for (i, b) in blocks.iter().enumerate() {
@@ -410,12 +419,13 @@ struct CompressedBlock {
 }
 
 /// Compresses an arbitrary metadata blob using parallel 256 KiB blocks when
-/// large (`FLAG_MULTI`) or a single block otherwise.
-fn compress_blob_parallel(src: &[u8]) -> (u8, Vec<u8>) {
+/// large (`FLAG_MULTI`) or a single block otherwise (`max_threads <= 1` spawns
+/// zero threads).
+fn compress_blob_with_threads(src: &[u8], max_threads: usize) -> (u8, Vec<u8>) {
     if src.len() <= BLOCK_RAW_SIZE {
         return compress_block(src);
     }
-    let blocks = compress_slices_parallel(&[src]);
+    let blocks = compress_slices_with_threads(&[src], max_threads);
     let mut w = BinWriter::new();
     w.u32(blocks.len() as u32);
     for b in &blocks {
@@ -429,8 +439,14 @@ fn compress_blob_parallel(src: &[u8]) -> (u8, Vec<u8>) {
     (FLAG_MULTI, w.0)
 }
 
-/// Decompresses a metadata blob produced by [`compress_blob_parallel`].
-fn decompress_blob_parallel(flag: u8, comp: &[u8], dst: &mut [u8]) -> Option<()> {
+/// Decompresses a metadata blob produced by [`compress_blob_with_threads`]
+/// (`max_threads <= 1` spawns zero threads).
+fn decompress_blob_with_threads(
+    flag: u8,
+    comp: &[u8],
+    dst: &mut [u8],
+    max_threads: usize,
+) -> Option<()> {
     if flag != FLAG_MULTI {
         return decompress_block_into(flag, comp, dst);
     }
@@ -460,11 +476,7 @@ fn decompress_blob_parallel(flag: u8, comp: &[u8], dst: &mut [u8]) -> Option<()>
         dst_rem = d_tail;
         tasks.push((fl, c_head, d_head));
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16)
-        .min(tasks.len())
-        .max(1);
+    let threads = effective_threads(max_threads).min(16).min(tasks.len()).max(1);
     if threads <= 1 {
         for (fl, c, d) in tasks {
             decompress_block_into(fl, c, d)?;
@@ -493,8 +505,9 @@ fn decompress_blob_parallel(flag: u8, comp: &[u8], dst: &mut [u8]) -> Option<()>
 }
 
 /// Splits raw page/blit buffers into <= 256 KiB blocks, compressing and hashing
-/// every block in parallel with lock-free dynamic work-stealing.
-fn compress_slices_parallel(slices: &[&[u8]]) -> Vec<CompressedBlock> {
+/// every block in parallel with lock-free dynamic work-stealing (`max_threads <= 1`
+/// spawns zero threads).
+fn compress_slices_with_threads(slices: &[&[u8]], max_threads: usize) -> Vec<CompressedBlock> {
     let mut jobs: Vec<&[u8]> = Vec::new();
     for &s in slices {
         if s.is_empty() {
@@ -508,11 +521,7 @@ fn compress_slices_parallel(slices: &[&[u8]]) -> Vec<CompressedBlock> {
     if jobs.is_empty() {
         return Vec::new();
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16)
-        .min(jobs.len())
-        .max(1);
+    let threads = effective_threads(max_threads).min(16).min(jobs.len()).max(1);
     if threads <= 1 {
         return jobs
             .into_iter()
@@ -556,10 +565,12 @@ fn compress_slices_parallel(slices: &[&[u8]]) -> Vec<CompressedBlock> {
 }
 
 /// Decompresses and verifies blocks directly into destination byte slices in
-/// parallel. Returns `None` if any block fails decompression or hash check.
-fn decompress_blocks_parallel(
+/// parallel (`max_threads <= 1` spawns zero threads). Returns `None` if any
+/// block fails decompression or hash check.
+fn decompress_blocks_with_threads(
     blocks: &[(u8, u64, &[u8])],
     dst_slices: &mut [&mut [u8]],
+    max_threads: usize,
 ) -> Option<()> {
     let mut tasks: Vec<(u8, u64, &[u8], &mut [u8])> = Vec::with_capacity(blocks.len());
     let mut bi = 0usize;
@@ -579,11 +590,7 @@ fn decompress_blocks_parallel(
     if bi != blocks.len() {
         return None;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16)
-        .min(tasks.len())
-        .max(1);
+    let threads = effective_threads(max_threads).min(16).min(tasks.len()).max(1);
     if threads <= 1 {
         for (flag, hash, comp, dst) in tasks {
             decompress_block_into(flag, comp, dst)?;
@@ -754,70 +761,12 @@ fn read_blend(r: &mut BinReader<'_>) -> Option<Blend> {
     }
 }
 
-/// Captures the exact `(page_size, pages, x, y, h)` state of `Shelves` using
-/// only its public `Clone` + `place` interface so cached restores match cold
-/// packing coordinates bit-for-bit on all subsequent growths.
-fn probe_shelves(s: &Shelves) -> (u32, u32, u32, u32, u32) {
-    let page_size = s.page_size;
-    let pages = s.pages;
-    if pages == 0 {
-        return (page_size, 0, 0, 0, 0);
-    }
-    let mut p1 = s.clone();
-    let (_, cur_x, cur_y) = p1.place(0, 0).expect("0x0 always fits");
-    let cur_h = if cur_x == 0 {
-        0
-    } else {
-        let mut p2 = s.clone();
-        let (_, _, y2) = p2.place(page_size, 0).expect("page_size x 0 fits");
-        y2.saturating_sub(cur_y)
-    };
-    (page_size, pages, cur_x, cur_y, cur_h)
-}
-
 fn write_shelves(w: &mut BinWriter, s: &Shelves) {
-    let (page_size, pages, cur_x, cur_y, cur_h) = probe_shelves(s);
-    w.u32(page_size);
-    w.u32(pages);
-    w.u32(cur_x);
-    w.u32(cur_y);
-    w.u32(cur_h);
+    w.bytes(&s.to_bytes());
 }
 
 fn read_shelves(r: &mut BinReader<'_>) -> Option<Shelves> {
-    let page_size = r.u32()?;
-    let pages = r.u32()?;
-    let cur_x = r.u32()?;
-    let cur_y = r.u32()?;
-    let cur_h = r.u32()?;
-    if cur_x > page_size || cur_y > page_size || cur_h > page_size || cur_y + cur_h > page_size {
-        return None;
-    }
-    let mut s = Shelves::new(page_size);
-    if pages == 0 {
-        return Some(s);
-    }
-    for _ in 0..pages - 1 {
-        s.place(page_size, page_size).ok()?;
-    }
-    if cur_y > 0 {
-        s.place(page_size, cur_y).ok()?;
-        if cur_x > 0 || cur_h > 0 {
-            s.place(cur_x, cur_h).ok()?;
-        }
-    } else if cur_x > 0 || cur_h > 0 {
-        if pages > 1 && cur_h == 0 {
-            // Unreachable for positive-height sprites; advance cleanly to a fresh page.
-            s.place(page_size, page_size).ok()?;
-        } else {
-            s.place(cur_x, cur_h).ok()?;
-        }
-    } else if pages == 1 {
-        s.place(0, 0).ok()?;
-    } else {
-        s.place(page_size, page_size).ok()?;
-    }
-    Some(s)
+    Shelves::from_bytes(r.bytes()?)
 }
 
 fn write_stamps(w: &mut BinWriter, stamps: &[FileStamp]) {
@@ -1150,6 +1099,26 @@ fn encode_metadata(compiled: &Compiled, growing: &Growing) -> Result<Vec<u8>, st
         w.str(n);
         w.u32(len);
     }
+    w.u32(growing.base_sheets.len() as u32);
+    for (&k, entry) in &growing.base_sheets {
+        w.u64(k);
+        w.u32(entry.cells);
+        w.u32(entry.sprites.len() as u32);
+        for &(idx, sid, twin) in &entry.sprites {
+            w.u32(idx);
+            w.u32(sid.0);
+            w.u32(twin.map_or(u32::MAX, |t| t.0));
+        }
+    }
+    w.u32(growing.base_font_sheets.len() as u32);
+    for (&k, glyphs) in &growing.base_font_sheets {
+        w.u64(k);
+        w.u32(glyphs.len() as u32);
+        for &(cp, sid) in glyphs {
+            w.i32(cp);
+            w.u32(sid.0);
+        }
+    }
     Ok(w.0)
 }
 
@@ -1304,6 +1273,37 @@ fn decode_metadata(bytes: &[u8], loader: &dyn ImageLoader) -> Option<(Compiled, 
         let len = r.u32()?;
         sheet_len.insert(n, len);
     }
+    let bs_count = r.u32()? as usize;
+    let mut base_sheets: FastMap<u64, BaseSheetEntry> =
+        FastMap::with_capacity_and_hasher(bs_count, FastBuildHasher);
+    for _ in 0..bs_count {
+        let k = r.u64()?;
+        let cells = r.u32()?;
+        let sp_count = r.u32()? as usize;
+        let mut list = Vec::with_capacity(sp_count);
+        for _ in 0..sp_count {
+            let idx = r.u32()?;
+            let sid = SpriteId(r.u32()?);
+            let twin_raw = r.u32()?;
+            let twin = (twin_raw != u32::MAX).then_some(SpriteId(twin_raw));
+            list.push((idx, sid, twin));
+        }
+        base_sheets.insert(k, BaseSheetEntry { cells, sprites: list });
+    }
+    let bfs_count = r.u32()? as usize;
+    let mut base_font_sheets: FastMap<u64, Vec<(i32, SpriteId)>> =
+        FastMap::with_capacity_and_hasher(bfs_count, FastBuildHasher);
+    for _ in 0..bfs_count {
+        let k = r.u64()?;
+        let g_count = r.u32()? as usize;
+        let mut glyphs = Vec::with_capacity(g_count);
+        for _ in 0..g_count {
+            let cp = r.i32()?;
+            let sid = SpriteId(r.u32()?);
+            glyphs.push((cp, sid));
+        }
+        base_font_sheets.insert(k, glyphs);
+    }
     if !r.buf.is_empty() {
         return None;
     }
@@ -1343,6 +1343,8 @@ fn decode_metadata(bytes: &[u8], loader: &dyn ImageLoader) -> Option<(Compiled, 
         seen,
         sheet_len,
         font_sources,
+        base_sheets,
+        base_font_sheets,
         state_hash,
     };
     Some((compiled, growing))
@@ -1376,6 +1378,10 @@ pub fn write_cache(
 
 /// Like [`write_cache`], embedding `stamps` in the header so warm loads can
 /// verify input freshness without parsing the source description.
+///
+/// Stores only `0..used_height` rows per page (via [`Atlas::page_used_heights`])
+/// so trailing unused rows take zero bytes on disk and zero decompression work
+/// on read.
 pub fn write_cache_stamped(
     path: &Path,
     key: u64,
@@ -1383,35 +1389,54 @@ pub fn write_cache_stamped(
     compiled: &Compiled,
     growing: &Growing,
 ) -> std::io::Result<()> {
+    write_cache_stamped_with_threads(path, key, stamps, compiled, growing, default_threads())
+}
+
+/// Like [`write_cache_stamped`], bounding worker threads (`<= 1` spawns zero
+/// threads).
+pub fn write_cache_stamped_with_threads(
+    path: &Path,
+    key: u64,
+    stamps: &[FileStamp],
+    compiled: &Compiled,
+    growing: &Growing,
+    max_threads: usize,
+) -> std::io::Result<()> {
+    let threads = effective_threads(max_threads);
     let mut sw = BinWriter::new();
     write_stamps(&mut sw, stamps);
     let stamps_raw = sw.0;
-    let stamps_hash = fast_hash64(&stamps_raw);
+    let stamps_hash = fast_hash64_with_threads(&stamps_raw, threads);
 
     let meta_raw = encode_metadata(compiled, growing)?;
-    let meta_hash = fast_hash64(&meta_raw);
-    let (meta_flag, meta_comp) = compress_blob_parallel(&meta_raw);
+    let meta_hash = fast_hash64_with_threads(&meta_raw, threads);
+    let (meta_flag, meta_comp) = compress_blob_with_threads(&meta_raw, threads);
 
+    let (rgba_used, index_used) = compiled.atlas.page_used_heights();
     let mut page_slices: Vec<&[u8]> =
         Vec::with_capacity(compiled.atlas.pages.len() + compiled.atlas.index_pages.len());
-    for page in &compiled.atlas.pages {
-        page_slices.push(page.as_bytes());
+    for (page, &uh) in compiled.atlas.pages.iter().zip(&rgba_used) {
+        let used_bytes = (uh as usize) * (page.width as usize) * 4;
+        page_slices.push(&page.as_bytes()[..used_bytes]);
     }
-    for page in &compiled.atlas.index_pages {
-        page_slices.push(&page.pixels);
+    for (page, &uh) in compiled.atlas.index_pages.iter().zip(&index_used) {
+        let used_bytes = (uh as usize) * (page.width as usize);
+        page_slices.push(&page.pixels[..used_bytes]);
     }
-    let blocks = compress_slices_parallel(&page_slices);
+    let blocks = compress_slices_with_threads(&page_slices, threads);
 
     let mut pixel_hdr = BinWriter::new();
     pixel_hdr.u32(compiled.atlas.pages.len() as u32);
     pixel_hdr.u32(compiled.atlas.index_pages.len() as u32);
-    for page in &compiled.atlas.pages {
+    for (page, &uh) in compiled.atlas.pages.iter().zip(&rgba_used) {
         pixel_hdr.u32(page.width);
         pixel_hdr.u32(page.height);
+        pixel_hdr.u32(uh);
     }
-    for page in &compiled.atlas.index_pages {
+    for (page, &uh) in compiled.atlas.index_pages.iter().zip(&index_used) {
         pixel_hdr.u32(page.width);
         pixel_hdr.u32(page.height);
+        pixel_hdr.u32(uh);
     }
     pixel_hdr.u32(blocks.len() as u32);
     for b in &blocks {
@@ -1423,7 +1448,7 @@ pub fn write_cache_stamped(
     let pixel_hdr_bytes = pixel_hdr.0;
     let pixel_payload_len: u64 =
         pixel_hdr_bytes.len() as u64 + blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
-    let pixel_hdr_hash = fast_hash64(&pixel_hdr_bytes);
+    let pixel_hdr_hash = fast_hash64_with_threads(&pixel_hdr_bytes, threads);
 
     atomic_write(path, |out| {
         out.write_all(MAGIC)?;
@@ -1489,6 +1514,7 @@ fn read_validated_meta(
     reader: &mut impl Read,
     hdr: &CacheHeader,
     loader: &dyn ImageLoader,
+    max_threads: usize,
     validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
 ) -> Option<(Compiled, Growing)> {
     if hdr.stamps_len > 64 << 20 || hdr.meta_raw_len > 256 << 20 || hdr.meta_comp_len > 256 << 20 {
@@ -1496,7 +1522,7 @@ fn read_validated_meta(
     }
     let mut stamps_raw = vec![0u8; hdr.stamps_len as usize];
     reader.read_exact(&mut stamps_raw).ok()?;
-    if fast_hash64(&stamps_raw) != hdr.stamps_hash {
+    if fast_hash64_with_threads(&stamps_raw, max_threads) != hdr.stamps_hash {
         return None;
     }
     let mut sr = BinReader::new(&stamps_raw);
@@ -1507,8 +1533,8 @@ fn read_validated_meta(
     let mut meta_comp = vec![0u8; hdr.meta_comp_len as usize];
     reader.read_exact(&mut meta_comp).ok()?;
     let mut meta_raw = vec![0u8; hdr.meta_raw_len as usize];
-    decompress_blob_parallel(hdr.meta_flag, &meta_comp, &mut meta_raw)?;
-    if fast_hash64(&meta_raw) != hdr.meta_hash {
+    decompress_blob_with_threads(hdr.meta_flag, &meta_comp, &mut meta_raw, max_threads)?;
+    if fast_hash64_with_threads(&meta_raw, max_threads) != hdr.meta_hash {
         return None;
     }
     decode_metadata(&meta_raw, loader)
@@ -1533,9 +1559,23 @@ pub fn read_cache_metadata_stamped(
     loader: &dyn ImageLoader,
     validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
 ) -> Option<(Compiled, Growing)> {
+    read_cache_metadata_stamped_with_threads(path, expected_key, loader, default_threads(), validate_stamps)
+}
+
+/// Like [`read_cache_metadata_stamped`], bounding worker threads (`<= 1` spawns
+/// zero threads).
+pub fn read_cache_metadata_stamped_with_threads(
+    path: &Path,
+    expected_key: u64,
+    loader: &dyn ImageLoader,
+    max_threads: usize,
+    validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
+) -> Option<(Compiled, Growing)> {
+    let threads = effective_threads(max_threads);
     let mut reader = BufReader::new(File::open(path).ok()?);
     let hdr = read_header(&mut reader, expected_key)?;
-    let (compiled, mut growing) = read_validated_meta(&mut reader, &hdr, loader, validate_stamps)?;
+    let (compiled, mut growing) =
+        read_validated_meta(&mut reader, &hdr, loader, threads, validate_stamps)?;
     growing.pixels = false;
     Some((compiled, growing))
 }
@@ -1558,12 +1598,26 @@ pub fn read_cache_stamped(
     loader: &dyn ImageLoader,
     validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
 ) -> Option<(Compiled, Growing)> {
+    read_cache_stamped_with_threads(path, expected_key, loader, default_threads(), validate_stamps)
+}
+
+/// Like [`read_cache_stamped`], bounding worker threads (`<= 1` spawns zero
+/// threads).
+pub fn read_cache_stamped_with_threads(
+    path: &Path,
+    expected_key: u64,
+    loader: &dyn ImageLoader,
+    max_threads: usize,
+    validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
+) -> Option<(Compiled, Growing)> {
+    let threads = effective_threads(max_threads);
     let mut file = File::open(path).ok()?;
     let hdr = read_header(&mut file, expected_key)?;
     if hdr.pixel_hdr_len > 64 << 20 || hdr.pixel_payload_len > 2 << 30 {
         return None;
     }
-    let (mut compiled, growing) = read_validated_meta(&mut file, &hdr, loader, validate_stamps)?;
+    let (mut compiled, growing) =
+        read_validated_meta(&mut file, &hdr, loader, threads, validate_stamps)?;
     let mut pixel_payload = vec![0u8; hdr.pixel_payload_len as usize];
     file.read_exact(&mut pixel_payload).ok()?;
 
@@ -1572,7 +1626,7 @@ pub fn read_cache_stamped(
         return None;
     }
     let (ph_bytes, comp_stream) = pixel_payload.split_at(ph_len);
-    if fast_hash64(ph_bytes) != hdr.pixel_hdr_hash {
+    if fast_hash64_with_threads(ph_bytes, threads) != hdr.pixel_hdr_hash {
         return None;
     }
     let mut pr = BinReader::new(ph_bytes);
@@ -1580,11 +1634,23 @@ pub fn read_cache_stamped(
     let index_count = pr.u32()? as usize;
     let mut rgba_dims = Vec::with_capacity(rgba_count);
     for _ in 0..rgba_count {
-        rgba_dims.push((pr.u32()?, pr.u32()?));
+        let w = pr.u32()?;
+        let h = pr.u32()?;
+        let used_h = pr.u32()?;
+        if used_h > h {
+            return None;
+        }
+        rgba_dims.push((w, h, used_h));
     }
     let mut index_dims = Vec::with_capacity(index_count);
     for _ in 0..index_count {
-        index_dims.push((pr.u32()?, pr.u32()?));
+        let w = pr.u32()?;
+        let h = pr.u32()?;
+        let used_h = pr.u32()?;
+        if used_h > h {
+            return None;
+        }
+        index_dims.push((w, h, used_h));
     }
     let block_count = pr.u32()? as usize;
     let mut blocks: Vec<(u8, u64, &[u8])> = Vec::with_capacity(block_count);
@@ -1605,39 +1671,59 @@ pub fn read_cache_stamped(
         return None;
     }
 
-    // Allocate RGBA and index pages in parallel across threads so Linux
-    // anonymous page zero-faults run concurrently rather than on one thread.
-    let (rgba_pages, index_pages) = std::thread::scope(|scope| {
-        let mut rgba_handles = Vec::with_capacity(rgba_count);
-        for &(w, h) in &rgba_dims {
-            rgba_handles.push(scope.spawn(move || {
-                let count = (w as usize).checked_mul(h as usize)?;
-                Some(RgbaImage { width: w, height: h, pixels: vec![[0u8; 4]; count] })
-            }));
+    // Allocate RGBA and index pages (in parallel when `threads > 1`, strictly
+    // single-threaded when `threads <= 1`). Zero-initialization leaves unused
+    // rows `used_h..height` zeroed cleanly without writing or decompressing them.
+    let (rgba_pages, index_pages) = if threads <= 1 || rgba_count + index_count <= 1 {
+        let mut rp = Vec::with_capacity(rgba_count);
+        for &(w, h, _) in &rgba_dims {
+            let count = (w as usize).checked_mul(h as usize)?;
+            rp.push(RgbaImage { width: w, height: h, pixels: vec![[0u8; 4]; count] });
         }
-        let mut idx_handles = Vec::with_capacity(index_count);
-        for &(w, h) in &index_dims {
-            idx_handles.push(scope.spawn(move || {
-                let count = (w as usize).checked_mul(h as usize)?;
-                Some(IndexImage { width: w, height: h, pixels: vec![0u8; count] })
-            }));
+        let mut ip = Vec::with_capacity(index_count);
+        for &(w, h, _) in &index_dims {
+            let count = (w as usize).checked_mul(h as usize)?;
+            ip.push(IndexImage { width: w, height: h, pixels: vec![0u8; count] });
         }
-        let rp: Option<Vec<RgbaImage>> = rgba_handles.into_iter().map(|h| h.join().ok()?).collect();
-        let ip: Option<Vec<IndexImage>> = idx_handles.into_iter().map(|h| h.join().ok()?).collect();
-        (rp, ip)
-    });
+        (Some(rp), Some(ip))
+    } else {
+        std::thread::scope(|scope| {
+            let mut rgba_handles = Vec::with_capacity(rgba_count);
+            for &(w, h, _) in &rgba_dims {
+                rgba_handles.push(scope.spawn(move || {
+                    let count = (w as usize).checked_mul(h as usize)?;
+                    Some(RgbaImage { width: w, height: h, pixels: vec![[0u8; 4]; count] })
+                }));
+            }
+            let mut idx_handles = Vec::with_capacity(index_count);
+            for &(w, h, _) in &index_dims {
+                idx_handles.push(scope.spawn(move || {
+                    let count = (w as usize).checked_mul(h as usize)?;
+                    Some(IndexImage { width: w, height: h, pixels: vec![0u8; count] })
+                }));
+            }
+            let rp: Option<Vec<RgbaImage>> =
+                rgba_handles.into_iter().map(|h| h.join().ok()?).collect();
+            let ip: Option<Vec<IndexImage>> =
+                idx_handles.into_iter().map(|h| h.join().ok()?).collect();
+            (rp, ip)
+        })
+    };
     compiled.atlas.pages = rgba_pages?;
     compiled.atlas.index_pages = index_pages?;
 
     let mut dst_slices: Vec<&mut [u8]> =
         Vec::with_capacity(compiled.atlas.pages.len() + compiled.atlas.index_pages.len());
-    for page in &mut compiled.atlas.pages {
-        dst_slices.push(bytemuck::cast_slice_mut(&mut page.pixels));
+    for (page, &(_, _, used_h)) in compiled.atlas.pages.iter_mut().zip(&rgba_dims) {
+        let used_bytes = (used_h as usize).checked_mul(page.width as usize)?.checked_mul(4)?;
+        let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut page.pixels);
+        dst_slices.push(&mut raw[..used_bytes]);
     }
-    for page in &mut compiled.atlas.index_pages {
-        dst_slices.push(&mut page.pixels);
+    for (page, &(_, _, used_h)) in compiled.atlas.index_pages.iter_mut().zip(&index_dims) {
+        let used_bytes = (used_h as usize).checked_mul(page.width as usize)?;
+        dst_slices.push(&mut page.pixels[..used_bytes]);
     }
-    decompress_blocks_parallel(&blocks, &mut dst_slices)?;
+    decompress_blocks_with_threads(&blocks, &mut dst_slices, threads)?;
     Some((compiled, growing))
 }
 
@@ -1678,6 +1764,12 @@ fn encode_growth_meta(growth: &Growth, delta: &GrowingDelta) -> Vec<u8> {
     w.u32(growth.unavailable.len() as u32);
     for &id in &growth.unavailable {
         w.u32(id);
+    }
+    w.u32(growth.segments.len() as u32);
+    for seg in &growth.segments {
+        w.u32(seg.sprite_end as u32);
+        w.u32(seg.set_end as u32);
+        w.u32(seg.layer_value_end as u32);
     }
 
     // GrowingDelta
@@ -1743,6 +1835,15 @@ fn decode_growth_meta(bytes: &[u8], loader: &dyn ImageLoader) -> Option<(Growth,
     for _ in 0..unavail_count {
         unavailable.insert(r.u32()?);
     }
+    let seg_count = r.u32()? as usize;
+    let mut segments = Vec::with_capacity(seg_count);
+    for _ in 0..seg_count {
+        segments.push(GrowthSegment {
+            sprite_end: r.u32()? as usize,
+            set_end: r.u32()? as usize,
+            layer_value_end: r.u32()? as usize,
+        });
+    }
 
     let shelves = (read_shelves(&mut r)?, read_shelves(&mut r)?);
     let texels = read_texel_vec(&mut r)?;
@@ -1781,7 +1882,7 @@ fn decode_growth_meta(bytes: &[u8], loader: &dyn ImageLoader) -> Option<(Growth,
         fonts,
         named,
         unavailable,
-        segments: Vec::new(),
+        segments,
     };
     let delta = GrowingDelta {
         shelves,
@@ -1804,14 +1905,28 @@ pub fn write_growth_cache(
     growth: &Growth,
     delta: &GrowingDelta,
 ) -> std::io::Result<()> {
+    write_growth_cache_with_threads(path, key, stamps, growth, delta, default_threads())
+}
+
+/// Like [`write_growth_cache`], bounding worker threads (`<= 1` spawns zero
+/// threads).
+pub fn write_growth_cache_with_threads(
+    path: &Path,
+    key: u64,
+    stamps: &[FileStamp],
+    growth: &Growth,
+    delta: &GrowingDelta,
+    max_threads: usize,
+) -> std::io::Result<()> {
+    let threads = effective_threads(max_threads);
     let mut sw = BinWriter::new();
     write_stamps(&mut sw, stamps);
     let stamps_raw = sw.0;
-    let stamps_hash = fast_hash64(&stamps_raw);
+    let stamps_hash = fast_hash64_with_threads(&stamps_raw, threads);
 
     let meta_raw = encode_growth_meta(growth, delta);
-    let meta_hash = fast_hash64(&meta_raw);
-    let (meta_flag, meta_comp) = compress_blob_parallel(&meta_raw);
+    let meta_hash = fast_hash64_with_threads(&meta_raw, threads);
+    let (meta_flag, meta_comp) = compress_blob_with_threads(&meta_raw, threads);
 
     let mut blit_slices: Vec<&[u8]> = Vec::with_capacity(growth.atlas.blits.len());
     for b in &growth.atlas.blits {
@@ -1820,7 +1935,7 @@ pub fn write_growth_cache(
             BlitPixels::Index(img) => blit_slices.push(&img.pixels),
         }
     }
-    let blocks = compress_slices_parallel(&blit_slices);
+    let blocks = compress_slices_with_threads(&blit_slices, threads);
 
     let mut blit_hdr = BinWriter::new();
     blit_hdr.u32(growth.atlas.blits.len() as u32);
@@ -1849,7 +1964,7 @@ pub fn write_growth_cache(
         blit_hdr.u64(blk.hash);
     }
     let blit_hdr_bytes = blit_hdr.0;
-    let blit_hdr_hash = fast_hash64(&blit_hdr_bytes);
+    let blit_hdr_hash = fast_hash64_with_threads(&blit_hdr_bytes, threads);
     let blit_payload_len: u64 =
         blit_hdr_bytes.len() as u64 + blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
 
@@ -1905,6 +2020,7 @@ fn read_validated_growth_meta(
     reader: &mut impl Read,
     hdr: &CacheHeader,
     loader: &dyn ImageLoader,
+    max_threads: usize,
     validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
 ) -> Option<(Growth, GrowingDelta)> {
     if hdr.stamps_len > 64 << 20 || hdr.meta_raw_len > 256 << 20 || hdr.meta_comp_len > 256 << 20 {
@@ -1912,7 +2028,7 @@ fn read_validated_growth_meta(
     }
     let mut stamps_raw = vec![0u8; hdr.stamps_len as usize];
     reader.read_exact(&mut stamps_raw).ok()?;
-    if fast_hash64(&stamps_raw) != hdr.stamps_hash {
+    if fast_hash64_with_threads(&stamps_raw, max_threads) != hdr.stamps_hash {
         return None;
     }
     let mut sr = BinReader::new(&stamps_raw);
@@ -1923,8 +2039,8 @@ fn read_validated_growth_meta(
     let mut meta_comp = vec![0u8; hdr.meta_comp_len as usize];
     reader.read_exact(&mut meta_comp).ok()?;
     let mut meta_raw = vec![0u8; hdr.meta_raw_len as usize];
-    decompress_blob_parallel(hdr.meta_flag, &meta_comp, &mut meta_raw)?;
-    if fast_hash64(&meta_raw) != hdr.meta_hash {
+    decompress_blob_with_threads(hdr.meta_flag, &meta_comp, &mut meta_raw, max_threads)?;
+    if fast_hash64_with_threads(&meta_raw, max_threads) != hdr.meta_hash {
         return None;
     }
     decode_growth_meta(&meta_raw, loader)
@@ -1938,9 +2054,22 @@ pub fn read_growth_cache_metadata(
     loader: &dyn ImageLoader,
     validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
 ) -> Option<(Growth, GrowingDelta)> {
+    read_growth_cache_metadata_with_threads(path, expected_key, loader, default_threads(), validate_stamps)
+}
+
+/// Like [`read_growth_cache_metadata`], bounding worker threads (`<= 1` spawns
+/// zero threads).
+pub fn read_growth_cache_metadata_with_threads(
+    path: &Path,
+    expected_key: u64,
+    loader: &dyn ImageLoader,
+    max_threads: usize,
+    validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
+) -> Option<(Growth, GrowingDelta)> {
+    let threads = effective_threads(max_threads);
     let mut reader = BufReader::new(File::open(path).ok()?);
     let hdr = read_growth_header(&mut reader, expected_key)?;
-    read_validated_growth_meta(&mut reader, &hdr, loader, validate_stamps)
+    read_validated_growth_meta(&mut reader, &hdr, loader, threads, validate_stamps)
 }
 
 /// Reads a full cached [`Growth`] (including parallel-decompressed blits) and
@@ -1951,13 +2080,26 @@ pub fn read_growth_cache(
     loader: &dyn ImageLoader,
     validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
 ) -> Option<(Growth, GrowingDelta)> {
+    read_growth_cache_with_threads(path, expected_key, loader, default_threads(), validate_stamps)
+}
+
+/// Like [`read_growth_cache`], bounding worker threads (`<= 1` spawns zero
+/// threads).
+pub fn read_growth_cache_with_threads(
+    path: &Path,
+    expected_key: u64,
+    loader: &dyn ImageLoader,
+    max_threads: usize,
+    validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
+) -> Option<(Growth, GrowingDelta)> {
+    let threads = effective_threads(max_threads);
     let mut file = File::open(path).ok()?;
     let hdr = read_growth_header(&mut file, expected_key)?;
     if hdr.pixel_hdr_len > 64 << 20 || hdr.pixel_payload_len > 2 << 30 {
         return None;
     }
     let (mut growth, delta) =
-        read_validated_growth_meta(&mut file, &hdr, loader, validate_stamps)?;
+        read_validated_growth_meta(&mut file, &hdr, loader, threads, validate_stamps)?;
     let mut blit_payload = vec![0u8; hdr.pixel_payload_len as usize];
     file.read_exact(&mut blit_payload).ok()?;
 
@@ -1966,7 +2108,7 @@ pub fn read_growth_cache(
         return None;
     }
     let (bh_bytes, comp_stream) = blit_payload.split_at(bh_len);
-    if fast_hash64(bh_bytes) != hdr.pixel_hdr_hash {
+    if fast_hash64_with_threads(bh_bytes, threads) != hdr.pixel_hdr_hash {
         return None;
     }
     let mut br = BinReader::new(bh_bytes);
@@ -2006,7 +2148,7 @@ pub fn read_growth_cache(
 
     // Map each blit to its range of compressed blocks, then allocate,
     // decompress, and hash every blit inside parallel work-stealing workers
-    // so memory allocation and zero-page faults run across all cores.
+    // (or strictly single-threaded when `threads <= 1`).
     let mut blit_ranges: Vec<(usize, usize)> = Vec::with_capacity(blit_count);
     let mut bi = 0usize;
     for &(_, _, _, is_rgba, w, h) in &blit_meta {
@@ -2057,12 +2199,8 @@ pub fn read_growth_cache(
         Some(Blit { page, x, y, pixels })
     };
 
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16)
-        .min(blit_count)
-        .max(1);
-    if threads <= 1 || blit_count < 4 {
+    let worker_threads = threads.min(16).min(blit_count).max(1);
+    if worker_threads <= 1 || blit_count < 4 {
         let mut blits = Vec::with_capacity(blit_count);
         for i in 0..blit_count {
             blits.push(build_blit(i)?);
@@ -2072,8 +2210,8 @@ pub fn read_growth_cache(
         let ok = AtomicBool::new(true);
         let next = AtomicUsize::new(0);
         let partials: Vec<Vec<(usize, Blit)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
+            let mut handles = Vec::with_capacity(worker_threads);
+            for _ in 0..worker_threads {
                 let ok_ref = &ok;
                 let next_ref = &next;
                 let build_ref = &build_blit;
@@ -2114,6 +2252,483 @@ pub fn read_growth_cache(
     Some((growth, delta))
 }
 
+// ---------------------------------------------------------------------------
+// Compact Table Codecs (`CALL_TAKE_TABLES`: zero pixels / zero blits)
+// ---------------------------------------------------------------------------
+
+fn pack_table_blob(magic: &[u8; 8], raw: &[u8]) -> Vec<u8> {
+    let threads = default_threads();
+    let hash = fast_hash64_with_threads(raw, threads);
+    let (flag, comp) = compress_blob_with_threads(raw, threads);
+    let mut out = Vec::with_capacity(37 + comp.len());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&TABLES_VERSION.to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(comp.len() as u64).to_le_bytes());
+    out.push(flag);
+    out.extend_from_slice(&hash.to_le_bytes());
+    out.extend_from_slice(&comp);
+    out
+}
+
+fn unpack_table_blob(bytes: &[u8], expected_magic: &[u8; 8]) -> Result<Vec<u8>, String> {
+    if bytes.len() < 37 {
+        return Err("table payload truncated".into());
+    }
+    if &bytes[0..8] != expected_magic {
+        return Err("table payload magic mismatch".into());
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if version != TABLES_VERSION {
+        return Err(format!("unsupported table payload version {version}"));
+    }
+    let raw_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let comp_len = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
+    let flag = bytes[28];
+    let hash = u64::from_le_bytes(bytes[29..37].try_into().unwrap());
+    if raw_len > 256 << 20 || comp_len as usize != bytes.len() - 37 {
+        return Err("table payload length invalid".into());
+    }
+    let mut raw = vec![0u8; raw_len as usize];
+    // Decode single-threaded so 32-bit guest callers never spawn threads.
+    decompress_blob_with_threads(flag, &bytes[37..], &mut raw, 1)
+        .ok_or_else(|| "table payload decompression failed".to_string())?;
+    if fast_hash64_with_threads(&raw, 1) != hash {
+        return Err("table payload checksum mismatch".into());
+    }
+    Ok(raw)
+}
+
+/// Encodes the pixel-free tables of `compiled` and `growing` into a compact,
+/// versioned, checksummed byte vector (strips all RGBA/index atlas pages).
+pub fn encode_compiled_tables(compiled: &Compiled, growing: &Growing) -> Vec<u8> {
+    let raw = encode_metadata(compiled, growing).expect("metadata encoding is infallible in memory");
+    pack_table_blob(TABLES_COMPILED_MAGIC, &raw)
+}
+
+/// Decodes a byte slice produced by [`encode_compiled_tables`], returning a
+/// pixel-free [`Compiled`] and [`Growing`] (with `pixels = false` and exact
+/// `shelves`, `state_hash`, and base reuse tables preserved).
+pub fn decode_compiled_tables(
+    bytes: &[u8],
+    loader: &dyn ImageLoader,
+) -> Result<(Compiled, Growing), String> {
+    let raw = unpack_table_blob(bytes, TABLES_COMPILED_MAGIC)?;
+    let (compiled, mut growing) = decode_metadata(&raw, loader)
+        .ok_or_else(|| "compiled table metadata decode failed".to_string())?;
+    growing.pixels = false;
+    Ok((compiled, growing))
+}
+
+/// Encodes a pixel-free [`Growth`] and [`GrowingDelta`] into a compact,
+/// versioned, checksummed byte vector (strips all `atlas.blits`).
+pub fn encode_growth_tables(growth: &Growth, delta: &GrowingDelta) -> Vec<u8> {
+    let raw = encode_growth_meta(growth, delta);
+    pack_table_blob(TABLES_GROWTH_MAGIC, &raw)
+}
+
+/// Decodes a byte slice produced by [`encode_growth_tables`], returning a
+/// blit-free [`Growth`] and [`GrowingDelta`].
+pub fn decode_growth_tables(
+    bytes: &[u8],
+    loader: &dyn ImageLoader,
+) -> Result<(Growth, GrowingDelta), String> {
+    let raw = unpack_table_blob(bytes, TABLES_GROWTH_MAGIC)?;
+    decode_growth_meta(&raw, loader)
+        .ok_or_else(|| "growth table metadata decode failed".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Order-Independent Content-Addressed Source Cache (`RDSRC01`)
+// ---------------------------------------------------------------------------
+
+/// One decoded frame stored in an order-independent [`SourceCacheEntry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedFramePixels {
+    Rgba(RgbaImage),
+    Index(IndexImage),
+}
+
+/// Precomputed blank-margin trim metadata for a single frame/cell/variant
+/// inside an order-independent [`SourceCacheEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedTrim {
+    pub frame: u32,
+    pub variant: u32,
+    pub rect: [u32; 4],
+    pub trim_x: u16,
+    pub trim_y: u16,
+    pub trim_w: u16,
+    pub trim_h: u16,
+    pub opaque: bool,
+    pub binary: bool,
+}
+
+/// Order-independent content-addressed decoded asset cache entry (`RDSRC01`).
+///
+/// Independent of [`Growing::state_hash`], shelf cursors, and asset load order
+/// so warm sessions reuse decoded frames, palettes, precomputed trims, and
+/// sample boxes even when sheets or units load in different orders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceCacheEntry {
+    pub frames: Vec<CachedFramePixels>,
+    pub palettes: Vec<Vec<u32>>,
+    pub trims: Vec<CachedTrim>,
+    /// Precomputed `sample_from = "box"` rects: `(frame, variant, cell_rect, sample_box)`.
+    pub sample_boxes: Vec<(u32, u32, [u32; 4], [u32; 4])>,
+}
+
+fn write_canonical_toml_value(w: &mut BinWriter, v: &toml::Value) {
+    match v {
+        toml::Value::String(s) => {
+            w.u8(1);
+            w.str(s);
+        }
+        toml::Value::Integer(i) => {
+            w.u8(2);
+            w.u64(*i as u64);
+        }
+        toml::Value::Float(f) => {
+            w.u8(3);
+            w.u64(f.to_bits());
+        }
+        toml::Value::Boolean(b) => {
+            w.u8(4);
+            w.bool(*b);
+        }
+        toml::Value::Datetime(dt) => {
+            w.u8(5);
+            w.str(&dt.to_string());
+        }
+        toml::Value::Array(arr) => {
+            w.u8(6);
+            w.u32(arr.len() as u32);
+            for item in arr {
+                write_canonical_toml_value(w, item);
+            }
+        }
+        toml::Value::Table(tbl) => {
+            w.u8(7);
+            let mut keys: Vec<&str> = tbl.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            w.u32(keys.len() as u32);
+            for k in keys {
+                w.str(k);
+                write_canonical_toml_value(w, &tbl[k]);
+            }
+        }
+    }
+}
+
+/// Deterministic, cross-platform content key for an order-independent
+/// [`SourceCacheEntry`], derived solely from the canonical asset identifier and
+/// canonicalized loader `options`.
+pub fn source_cache_key(canonical_source: &str, options: &toml::Table) -> u64 {
+    let mut w = BinWriter::new();
+    w.0.extend_from_slice(SOURCE_MAGIC);
+    w.str(canonical_source);
+    let mut keys: Vec<&str> = options.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    w.u32(keys.len() as u32);
+    for k in keys {
+        w.str(k);
+        write_canonical_toml_value(&mut w, &options[k]);
+    }
+    fast_hash64_with_threads(&w.0, 1)
+}
+
+/// Atomically writes an order-independent [`SourceCacheEntry`] (`RDSRC01`) to
+/// `path`, with embedded `stamps` and parallel-compressed frame payloads.
+pub fn write_source_cache(
+    path: &Path,
+    key: u64,
+    stamps: &[FileStamp],
+    entry: &SourceCacheEntry,
+) -> std::io::Result<()> {
+    write_source_cache_with_threads(path, key, stamps, entry, default_threads())
+}
+
+/// Like [`write_source_cache`], bounding worker threads (`<= 1` spawns zero
+/// threads).
+pub fn write_source_cache_with_threads(
+    path: &Path,
+    key: u64,
+    stamps: &[FileStamp],
+    entry: &SourceCacheEntry,
+    max_threads: usize,
+) -> std::io::Result<()> {
+    let threads = effective_threads(max_threads);
+    let mut sw = BinWriter::new();
+    write_stamps(&mut sw, stamps);
+    let stamps_raw = sw.0;
+    let stamps_hash = fast_hash64_with_threads(&stamps_raw, threads);
+
+    let mut mw = BinWriter::new();
+    mw.u32(entry.palettes.len() as u32);
+    for pal in &entry.palettes {
+        mw.u32_slice(pal);
+    }
+    mw.u32(entry.trims.len() as u32);
+    for t in &entry.trims {
+        mw.u32(t.frame);
+        mw.u32(t.variant);
+        for v in t.rect {
+            mw.u32(v);
+        }
+        mw.u16(t.trim_x);
+        mw.u16(t.trim_y);
+        mw.u16(t.trim_w);
+        mw.u16(t.trim_h);
+        mw.bool(t.opaque);
+        mw.bool(t.binary);
+    }
+    mw.u32(entry.sample_boxes.len() as u32);
+    for &(frame, variant, rect, sbox) in &entry.sample_boxes {
+        mw.u32(frame);
+        mw.u32(variant);
+        for v in rect {
+            mw.u32(v);
+        }
+        for v in sbox {
+            mw.u32(v);
+        }
+    }
+    let meta_raw = mw.0;
+    let meta_hash = fast_hash64_with_threads(&meta_raw, threads);
+    let (meta_flag, meta_comp) = compress_blob_with_threads(&meta_raw, threads);
+
+    let mut frame_slices: Vec<&[u8]> = Vec::with_capacity(entry.frames.len());
+    for f in &entry.frames {
+        match f {
+            CachedFramePixels::Rgba(img) => frame_slices.push(img.as_bytes()),
+            CachedFramePixels::Index(img) => frame_slices.push(&img.pixels),
+        }
+    }
+    let blocks = compress_slices_with_threads(&frame_slices, threads);
+
+    let mut frame_hdr = BinWriter::new();
+    frame_hdr.u32(entry.frames.len() as u32);
+    for f in &entry.frames {
+        match f {
+            CachedFramePixels::Rgba(img) => {
+                frame_hdr.u8(1);
+                frame_hdr.u32(img.width);
+                frame_hdr.u32(img.height);
+            }
+            CachedFramePixels::Index(img) => {
+                frame_hdr.u8(0);
+                frame_hdr.u32(img.width);
+                frame_hdr.u32(img.height);
+            }
+        }
+    }
+    frame_hdr.u32(blocks.len() as u32);
+    for blk in &blocks {
+        frame_hdr.u32(blk.raw_len);
+        frame_hdr.u32(blk.data.len() as u32);
+        frame_hdr.u8(blk.flag);
+        frame_hdr.u64(blk.hash);
+    }
+    let frame_hdr_bytes = frame_hdr.0;
+    let frame_hdr_hash = fast_hash64_with_threads(&frame_hdr_bytes, threads);
+    let frame_payload_len: u64 =
+        frame_hdr_bytes.len() as u64 + blocks.iter().map(|b| b.data.len() as u64).sum::<u64>();
+
+    atomic_write(path, |out| {
+        out.write_all(SOURCE_MAGIC)?;
+        out.write_all(&SOURCE_VERSION.to_le_bytes())?;
+        out.write_all(&key.to_le_bytes())?;
+        out.write_all(&(stamps_raw.len() as u64).to_le_bytes())?;
+        out.write_all(&stamps_hash.to_le_bytes())?;
+        out.write_all(&(meta_raw.len() as u64).to_le_bytes())?;
+        out.write_all(&(meta_comp.len() as u64).to_le_bytes())?;
+        out.write_all(&[meta_flag])?;
+        out.write_all(&meta_hash.to_le_bytes())?;
+        out.write_all(&(frame_hdr_bytes.len() as u64).to_le_bytes())?;
+        out.write_all(&frame_hdr_hash.to_le_bytes())?;
+        out.write_all(&frame_payload_len.to_le_bytes())?;
+
+        out.write_all(&stamps_raw)?;
+        out.write_all(&meta_comp)?;
+        out.write_all(&frame_hdr_bytes)?;
+        for b in &blocks {
+            out.write_all(&b.data)?;
+        }
+        Ok(())
+    })
+}
+
+/// Reads an order-independent [`SourceCacheEntry`] (`RDSRC01`) from `path`,
+/// verifying key, embedded `stamps`, and per-block integrity hashes.
+pub fn read_source_cache(
+    path: &Path,
+    expected_key: u64,
+    validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
+) -> Option<SourceCacheEntry> {
+    read_source_cache_with_threads(path, expected_key, default_threads(), validate_stamps)
+}
+
+/// Like [`read_source_cache`], bounding worker threads (`<= 1` spawns zero
+/// threads).
+pub fn read_source_cache_with_threads(
+    path: &Path,
+    expected_key: u64,
+    max_threads: usize,
+    validate_stamps: impl FnOnce(&[FileStamp]) -> bool,
+) -> Option<SourceCacheEntry> {
+    let threads = effective_threads(max_threads);
+    let mut file = File::open(path).ok()?;
+    let mut hdr_buf = [0u8; 85];
+    file.read_exact(&mut hdr_buf).ok()?;
+    if &hdr_buf[0..8] != SOURCE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(hdr_buf[8..12].try_into().ok()?);
+    let key = u64::from_le_bytes(hdr_buf[12..20].try_into().ok()?);
+    if version != SOURCE_VERSION || key != expected_key {
+        return None;
+    }
+    let stamps_len = u64::from_le_bytes(hdr_buf[20..28].try_into().ok()?);
+    let stamps_hash = u64::from_le_bytes(hdr_buf[28..36].try_into().ok()?);
+    let meta_raw_len = u64::from_le_bytes(hdr_buf[36..44].try_into().ok()?);
+    let meta_comp_len = u64::from_le_bytes(hdr_buf[44..52].try_into().ok()?);
+    let meta_flag = hdr_buf[52];
+    let meta_hash = u64::from_le_bytes(hdr_buf[53..61].try_into().ok()?);
+    let frame_hdr_len = u64::from_le_bytes(hdr_buf[61..69].try_into().ok()?);
+    let frame_hdr_hash = u64::from_le_bytes(hdr_buf[69..77].try_into().ok()?);
+    let frame_payload_len = u64::from_le_bytes(hdr_buf[77..85].try_into().ok()?);
+
+    if stamps_len > 64 << 20
+        || meta_raw_len > 128 << 20
+        || meta_comp_len > 128 << 20
+        || frame_hdr_len > 64 << 20
+        || frame_payload_len > 1 << 30
+    {
+        return None;
+    }
+
+    let mut stamps_raw = vec![0u8; stamps_len as usize];
+    file.read_exact(&mut stamps_raw).ok()?;
+    if fast_hash64_with_threads(&stamps_raw, threads) != stamps_hash {
+        return None;
+    }
+    let mut sr = BinReader::new(&stamps_raw);
+    let stamps = read_stamps(&mut sr)?;
+    if !sr.buf.is_empty() || !validate_stamps(&stamps) {
+        return None;
+    }
+
+    let mut meta_comp = vec![0u8; meta_comp_len as usize];
+    file.read_exact(&mut meta_comp).ok()?;
+    let mut meta_raw = vec![0u8; meta_raw_len as usize];
+    decompress_blob_with_threads(meta_flag, &meta_comp, &mut meta_raw, threads)?;
+    if fast_hash64_with_threads(&meta_raw, threads) != meta_hash {
+        return None;
+    }
+    let mut mr = BinReader::new(&meta_raw);
+    let pal_count = mr.u32()? as usize;
+    let mut palettes = Vec::with_capacity(pal_count);
+    for _ in 0..pal_count {
+        palettes.push(mr.u32_vec()?);
+    }
+    let trim_count = mr.u32()? as usize;
+    let mut trims = Vec::with_capacity(trim_count);
+    for _ in 0..trim_count {
+        trims.push(CachedTrim {
+            frame: mr.u32()?,
+            variant: mr.u32()?,
+            rect: [mr.u32()?, mr.u32()?, mr.u32()?, mr.u32()?],
+            trim_x: mr.u16()?,
+            trim_y: mr.u16()?,
+            trim_w: mr.u16()?,
+            trim_h: mr.u16()?,
+            opaque: mr.bool()?,
+            binary: mr.bool()?,
+        });
+    }
+    let sbox_count = mr.u32()? as usize;
+    let mut sample_boxes = Vec::with_capacity(sbox_count);
+    for _ in 0..sbox_count {
+        let frame = mr.u32()?;
+        let variant = mr.u32()?;
+        let rect = [mr.u32()?, mr.u32()?, mr.u32()?, mr.u32()?];
+        let sbox = [mr.u32()?, mr.u32()?, mr.u32()?, mr.u32()?];
+        sample_boxes.push((frame, variant, rect, sbox));
+    }
+    if !mr.buf.is_empty() {
+        return None;
+    }
+
+    let mut frame_payload = vec![0u8; frame_payload_len as usize];
+    file.read_exact(&mut frame_payload).ok()?;
+    let fh_len = frame_hdr_len as usize;
+    if fh_len > frame_payload.len() {
+        return None;
+    }
+    let (fh_bytes, comp_stream) = frame_payload.split_at(fh_len);
+    if fast_hash64_with_threads(fh_bytes, threads) != frame_hdr_hash {
+        return None;
+    }
+    let mut fr = BinReader::new(fh_bytes);
+    let frame_count = fr.u32()? as usize;
+    let mut frame_meta = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count {
+        let is_rgba = match fr.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let w = fr.u32()?;
+        let h = fr.u32()?;
+        frame_meta.push((is_rgba, w, h));
+    }
+    let block_count = fr.u32()? as usize;
+    let mut blocks: Vec<(u8, u64, &[u8])> = Vec::with_capacity(block_count);
+    let mut cursor = 0usize;
+    for _ in 0..block_count {
+        let _raw_len = fr.u32()? as usize;
+        let comp_len = fr.u32()? as usize;
+        let flag = fr.u8()?;
+        let hash = fr.u64()?;
+        let end = cursor.checked_add(comp_len)?;
+        if end > comp_stream.len() {
+            return None;
+        }
+        blocks.push((flag, hash, &comp_stream[cursor..end]));
+        cursor = end;
+    }
+    if !fr.buf.is_empty() || cursor != comp_stream.len() {
+        return None;
+    }
+
+    let mut frames = Vec::with_capacity(frame_count);
+    for &(is_rgba, w, h) in &frame_meta {
+        let count = (w as usize).checked_mul(h as usize)?;
+        if is_rgba {
+            frames.push(CachedFramePixels::Rgba(RgbaImage {
+                width: w,
+                height: h,
+                pixels: vec![[0u8; 4]; count],
+            }));
+        } else {
+            frames.push(CachedFramePixels::Index(IndexImage {
+                width: w,
+                height: h,
+                pixels: vec![0u8; count],
+            }));
+        }
+    }
+    let mut dst_slices: Vec<&mut [u8]> = Vec::with_capacity(frame_count);
+    for f in &mut frames {
+        match f {
+            CachedFramePixels::Rgba(img) => dst_slices.push(bytemuck::cast_slice_mut(&mut img.pixels)),
+            CachedFramePixels::Index(img) => dst_slices.push(&mut img.pixels),
+        }
+    }
+    decompress_blocks_with_threads(&blocks, &mut dst_slices, threads)?;
+    Some(SourceCacheEntry { frames, palettes, trims, sample_boxes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2140,6 +2755,72 @@ mod tests {
             let restored = read_shelves(&mut br).unwrap();
             assert_eq!(restored, s, "mismatch after placing {w}x{h}");
         }
+        // Multi-shelf height buckets, starting_at_page, and seal_open all roundtrip losslessly.
+        let mut s2 = Shelves::starting_at_page(256, 3);
+        s2.place(40, 16).unwrap();
+        s2.place(40, 48).unwrap();
+        s2.place(40, 20).unwrap();
+        s2.seal_open();
+        s2.place(30, 16).unwrap();
+        let mut bw = BinWriter::new();
+        write_shelves(&mut bw, &s2);
+        let mut br = BinReader::new(&bw.0);
+        let restored2 = read_shelves(&mut br).unwrap();
+        assert_eq!(restored2, s2);
+        assert_eq!(restored2.sealed(), s2.sealed());
+        assert_eq!(restored2.open_shelves(), s2.open_shelves());
+    }
+
+    #[test]
+    fn source_cache_rdsrc01_roundtrip_and_stamp_invalidation() {
+        let mut opts1 = toml::Table::new();
+        opts1.insert("b".into(), toml::Value::Integer(2));
+        opts1.insert("a".into(), toml::Value::Array(vec![toml::Value::Integer(254), toml::Value::Integer(255)]));
+        let mut opts2 = toml::Table::new();
+        opts2.insert("a".into(), toml::Value::Array(vec![toml::Value::Integer(254), toml::Value::Integer(255)]));
+        opts2.insert("b".into(), toml::Value::Integer(2));
+        let k1 = source_cache_key("Art/Units/Warrior/WarriorRun.flc", &opts1);
+        let k2 = source_cache_key("Art/Units/Warrior/WarriorRun.flc", &opts2);
+        assert_eq!(k1, k2, "canonical source_cache_key must be insertion-order independent");
+        assert_ne!(k1, source_cache_key("Art/Units/Scout/ScoutRun.flc", &opts1));
+
+        let entry = SourceCacheEntry {
+            frames: vec![
+                CachedFramePixels::Index(IndexImage::from_fn(24, 18, |x, y| ((x * 5 + y) % 256) as u8)),
+                CachedFramePixels::Rgba(RgbaImage::from_fn(12, 10, |x, y| [x as u8, y as u8, 200, 255])),
+            ],
+            palettes: vec![(0..256u32).map(|i| i | 0xFF00_0000).collect()],
+            trims: vec![CachedTrim {
+                frame: 0,
+                variant: 1,
+                rect: [0, 0, 24, 18],
+                trim_x: 2,
+                trim_y: 3,
+                trim_w: 20,
+                trim_h: 12,
+                opaque: false,
+                binary: true,
+            }],
+            sample_boxes: vec![(0, 0, [0, 0, 24, 18], [2, 3, 20, 12])],
+        };
+        let stamps = vec![FileStamp {
+            path: "Art/Units/Warrior/WarriorRun.flc".into(),
+            len: 9876,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 123_456,
+            exists: true,
+        }];
+        let path = std::env::temp_dir().join(format!(
+            "render-desc-rdsrc01-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        write_source_cache_with_threads(&path, k1, &stamps, &entry, 1).unwrap();
+        assert!(read_source_cache_with_threads(&path, k1 ^ 1, 1, |_| true).is_none());
+        assert!(read_source_cache_with_threads(&path, k1, 1, |_| false).is_none());
+        let restored = read_source_cache_with_threads(&path, k1, 2, |s| s == stamps.as_slice()).unwrap();
+        assert_eq!(restored, entry);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

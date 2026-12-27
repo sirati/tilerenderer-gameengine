@@ -356,7 +356,160 @@ fn toml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+fn whole_base_sprite(source: &str, bbox: [u32; 4], keyed: bool, palette: Option<&PaletteFrom>) -> String {
+    let [x, y, w, h] = bbox;
+    let pal = palette.map(|p| format!("~{p}")).unwrap_or_default();
+    format!("ScreenWhole@{source}#{x},{y},{w},{h}{}{pal}/0", if keyed { "k" } else { "" })
+}
+
+struct WholeGroupPlan {
+    /// Synthetic base sheet `(sheet_name, image_name, group_name, bbox)` if no
+    /// existing region covers the union bounding box.
+    synthetic: Option<(String, String, String, [u32; 4])>,
+    /// Base sprite name (`".../0"`) referenced by alias sheets.
+    base_sprite: String,
+    /// Image name used by the base sheet.
+    base_image: String,
+    /// Origin `[min_x, min_y]` of the base sheet in source coordinates.
+    base_origin: [u32; 2],
+    /// Index in `self.regions` that serves as the base sheet (not aliased),
+    /// if an existing region covers the full union bbox.
+    covering_region: Option<usize>,
+}
+
+struct WholeAliasPlan {
+    /// Synthetic base sheets to emit (in deterministic order).
+    synthetics: Vec<(String, String, String, [u32; 4])>,
+    /// Per region index in `self.regions`, `Some((base_sprite, rel_origin, palette_image))`
+    /// when the region aliases a whole/covering base sprite.
+    region_alias: Vec<Option<(String, [u32; 2], Option<String>)>>,
+}
+
 impl ScreenArt {
+    /// Plans whole-image sub-rect aliasing across `self.regions` so multi-crop
+    /// and keyed/opaque views of the same source image share one atlas placement
+    /// instead of duplicating pixels.
+    fn plan_whole_aliases(
+        &self,
+        image_index: &std::collections::HashMap<
+            (&str, bool, Option<&(String, (i32, i32))>, Option<&PaletteFrom>),
+            usize,
+        >,
+        policy: &impl Fn(&Region) -> Vec<[i32; 4]>,
+    ) -> WholeAliasPlan {
+        const MAX_WHOLE_SIDE: u32 = 2048;
+        let regions: Vec<&Region> = self.regions.iter().collect();
+        let mut by_source: std::collections::BTreeMap<&str, Vec<usize>> = std::collections::BTreeMap::new();
+        for (idx, r) in regions.iter().enumerate() {
+            if r.mask.is_some()
+                || r.rect[0] < 0
+                || r.rect[1] < 0
+                || r.rect[2] <= 0
+                || r.rect[3] <= 0
+                || matches!(background(r, policy(r)), Background::Partial(_))
+            {
+                continue;
+            }
+            by_source.entry(r.source.as_str()).or_default().push(idx);
+        }
+
+        let mut synthetics = Vec::new();
+        let mut region_alias: Vec<Option<(String, [u32; 2], Option<String>)>> = vec![None; regions.len()];
+        let image_name_of = |r: &Region| -> String {
+            format!(
+                "screen_{}{}",
+                image_index[&(r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())],
+                if r.keyed { "k" } else { "o" }
+            )
+        };
+
+        for (source, group) in by_source {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            let mut sum_area = 0u64;
+            for &idx in &group {
+                let [x, y, w, h] = regions[idx].rect;
+                let (x, y, w, h) = (x as u32, y as u32, w as u32, h as u32);
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x.saturating_add(w));
+                max_y = max_y.max(y.saturating_add(h));
+                sum_area = sum_area.saturating_add(u64::from(w) * u64::from(h));
+            }
+            let bw = max_x.saturating_sub(min_x);
+            let bh = max_y.saturating_sub(min_y);
+            if bw == 0 || bh == 0 || bw > MAX_WHOLE_SIDE || bh > MAX_WHOLE_SIDE {
+                continue;
+            }
+            let bbox_area = u64::from(bw) * u64::from(bh);
+            // Alias only when regions overlap or densely cover their union bbox
+            // (avoids merging tiny, distant crops across a huge empty expanse).
+            if sum_area <= bbox_area && sum_area.saturating_mul(10) < bbox_area.saturating_mul(6) {
+                continue;
+            }
+
+            // Prefer an existing region that already covers the union bbox so we
+            // don't emit an extra synthetic sheet when the whole picture is drawn.
+            let covering = group
+                .iter()
+                .copied()
+                .find(|&idx| {
+                    let [x, y, w, h] = regions[idx].rect;
+                    x as u32 == min_x && y as u32 == min_y && w as u32 == bw && h as u32 == bh
+                });
+
+            let plan = if let Some(cov_idx) = covering {
+                let cov = regions[cov_idx];
+                WholeGroupPlan {
+                    synthetic: None,
+                    base_sprite: region_sprite(cov),
+                    base_image: image_name_of(cov),
+                    base_origin: [min_x, min_y],
+                    covering_region: Some(cov_idx),
+                }
+            } else {
+                let rep = regions[group[0]];
+                let whole_idx = synthetics.len();
+                let base_sprite = whole_base_sprite(source, [min_x, min_y, bw, bh], rep.keyed, rep.palette.as_ref());
+                let base_group = base_sprite.trim_end_matches("/0").to_owned();
+                let base_image = image_name_of(rep);
+                WholeGroupPlan {
+                    synthetic: Some((
+                        format!("screen_whole_{whole_idx}"),
+                        base_image.clone(),
+                        base_group,
+                        [min_x, min_y, bw, bh],
+                    )),
+                    base_sprite,
+                    base_image,
+                    base_origin: [min_x, min_y],
+                    covering_region: None,
+                }
+            };
+
+            if let Some(synth) = plan.synthetic {
+                synthetics.push(synth);
+            }
+            for &idx in &group {
+                if plan.covering_region == Some(idx) {
+                    continue;
+                }
+                let r = regions[idx];
+                let r_img = image_name_of(r);
+                let pal_img = (r_img != plan.base_image).then_some(r_img);
+                let rel = [r.rect[0] as u32 - plan.base_origin[0], r.rect[1] as u32 - plan.base_origin[1]];
+                region_alias[idx] = Some((plan.base_sprite.clone(), rel, pal_img));
+            }
+        }
+
+        WholeAliasPlan { synthetics, region_alias }
+    }
+
     /// Adds what `elements` need; whether anything was new.
     pub fn add(&mut self, elements: &[Element]) -> bool {
         let mut new = false;
@@ -545,9 +698,38 @@ impl ScreenArt {
         type Key<'a> = (&'a str, bool, Option<&'a (String, (i32, i32))>, Option<&'a PaletteFrom>);
         let images: BTreeSet<Key> = self.regions.iter().chain(self.resized_regions.iter().map(|(r, _, _)| r)).map(|r| (r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())).collect();
         let index: std::collections::HashMap<Key, usize> = images.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let alias_plan = self.plan_whole_aliases(&index, &policy);
+        for (sheet_name, image, group, [x, y, w, h]) in &alias_plan.synthetics {
+            let _ = writeln!(
+                out,
+                "[sheets.{sheet_name}]\nimage = \"{image}\"\norigin = [{x}, {y}]\ncell = [{w}, {h}]\ngrid = [1, 1]\ngroup = {}\nscaling = \"keep\"\n",
+                toml_str(group)
+            );
+        }
         for (n, r) in self.regions.iter().enumerate() {
-            let image = format!("screen_{}{}", index[&(r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())], if r.keyed { "k" } else { "o" });
             let [x, y, w, h] = r.rect;
+            if let Some((base_sprite, [rx, ry], pal_img)) = &alias_plan.region_alias[n] {
+                let _ = write!(
+                    out,
+                    "[sheets.screen_region_{n}]\nsprite = {}\n",
+                    toml_str(base_sprite)
+                );
+                if let Some(pi) = pal_img {
+                    let _ = writeln!(out, "palette_image = \"{pi}\"");
+                }
+                let _ = writeln!(
+                    out,
+                    "origin = [{rx}, {ry}]\ncell = [{w}, {h}]\ngrid = [1, 1]\ngroup = {}\nscaling = \"keep\"",
+                    toml_str(region_sprite(r).trim_end_matches("/0"))
+                );
+                match background(r, policy(r)) {
+                    Background::None => out.push('\n'),
+                    Background::Whole => out.push_str("sampling = \"ui-background\"\n\n"),
+                    Background::Partial(_) => unreachable!("partial backgrounds are never aliased"),
+                }
+                continue;
+            }
+            let image = format!("screen_{}{}", index[&(r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())], if r.keyed { "k" } else { "o" });
             let _ = writeln!(
                 out,
                 "[sheets.screen_region_{n}]\nimage = \"{image}\"\norigin = [{x}, {y}]\ncell = [{w}, {h}]\ngrid = [1, 1]\ngroup = {}\nscaling = \"keep\"\n",
@@ -636,13 +818,47 @@ impl ScreenArt {
             .map(|r| (r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref()))
             .collect();
         let index: std::collections::HashMap<Key, usize> = images.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let alias_plan = self.plan_whole_aliases(&index, &policy);
+        for (sheet_name, image, group, [x, y, w, h]) in alias_plan.synthetics {
+            out.sheets.insert(
+                sheet_name,
+                render_desc::SheetDesc {
+                    image,
+                    origin: [x, y],
+                    cell: [w, h],
+                    grid: Some([1, 1]),
+                    group: Some(group),
+                    scaling: render_desc::SheetScaling::Keep,
+                    ..Default::default()
+                },
+            );
+        }
         for (n, r) in self.regions.iter().enumerate() {
+            let [x, y, w, h] = r.rect;
+            if let Some((base_sprite, rel, pal_img)) = &alias_plan.region_alias[n] {
+                let mut sheet = render_desc::SheetDesc {
+                    sprite: Some(base_sprite.clone()),
+                    palette_image: pal_img.clone(),
+                    origin: *rel,
+                    cell: [w as u32, h as u32],
+                    grid: Some([1, 1]),
+                    group: Some(region_sprite(r).trim_end_matches("/0").to_owned()),
+                    scaling: render_desc::SheetScaling::Keep,
+                    ..Default::default()
+                };
+                match background(r, policy(r)) {
+                    Background::None => {}
+                    Background::Whole => sheet.sampling = render_desc::Sampling::UiBackground,
+                    Background::Partial(_) => unreachable!("partial backgrounds are never aliased"),
+                }
+                out.sheets.insert(format!("screen_region_{n}"), sheet);
+                continue;
+            }
             let image = format!(
                 "screen_{}{}",
                 index[&(r.source.as_str(), r.keyed, r.mask.as_ref(), r.palette.as_ref())],
                 if r.keyed { "k" } else { "o" }
             );
-            let [x, y, w, h] = r.rect;
             let mut sheet = render_desc::SheetDesc {
                 image: image.clone(),
                 origin: [x as u32, y as u32],
@@ -1263,6 +1479,110 @@ mod tests {
         assert_eq!(c1.sprite_names, c2.sprite_names);
         assert_eq!(c1.atlas.sprites, c2.atlas.sprites);
         assert_eq!(c1.atlas.pages, c2.atlas.pages);
+    }
+
+    #[test]
+    fn whole_pcx_aliasing_deduplicates_indexed_crops_and_keyed_opaque_views_with_bit_exact_render() {
+        struct IndexedUiLoader;
+        impl render_desc::ImageLoader for IndexedUiLoader {
+            fn load(&self, _: &str, options: &toml::Table) -> Result<Vec<tile_render::RgbaImage>, String> {
+                let keyed = options.get("transparent").and_then(toml::Value::as_array).is_some_and(|a| !a.is_empty());
+                Ok(vec![tile_render::RgbaImage::from_fn(64, 48, |x, y| {
+                    let idx = if (x + y) % 11 == 0 { 255u8 } else { ((x * 3 + y * 5) % 250) as u8 };
+                    if keyed && idx == 255 { [0, 0, 0, 0] } else { [idx, 255 - idx, 140, 255] }
+                })])
+            }
+            fn indexed(&self, _: &str, options: &toml::Table) -> Result<Option<Vec<render_desc::IndexedFrame>>, String> {
+                let keyed = options.get("transparent").and_then(toml::Value::as_array).is_some_and(|a| !a.is_empty());
+                let mut pal = vec![[0u8; 4]; 256];
+                for i in 0..256 {
+                    pal[i] = if keyed && i == 255 { [0, 0, 0, 0] } else { [i as u8, (255 - i) as u8, 140, 255] };
+                }
+                let pixels = tile_render::IndexImage::from_fn(64, 48, |x, y| {
+                    if (x + y) % 11 == 0 { 255u8 } else { ((x * 3 + y * 5) % 250) as u8 }
+                });
+                Ok(Some(vec![render_desc::IndexedFrame { pixels, palette: pal }]))
+            }
+            fn indexed_palettes(&self, s: &str, o: &toml::Table) -> Result<Option<Vec<Vec<[u8; 4]>>>, String> {
+                Ok(self.indexed(s, o)?.map(|v| v.into_iter().map(|f| f.palette).collect()))
+            }
+        }
+
+        let r_whole_o = Region { source: "panel.pcx".into(), rect: [0, 0, 64, 48], keyed: false, mask: None, palette: None };
+        let r_whole_k = Region { source: "panel.pcx".into(), rect: [0, 0, 64, 48], keyed: true, mask: None, palette: None };
+        let r_sub_k = Region { source: "panel.pcx".into(), rect: [8, 6, 32, 24], keyed: true, mask: None, palette: None };
+        let r_sub_o = Region { source: "panel.pcx".into(), rect: [24, 16, 32, 24], keyed: false, mask: None, palette: None };
+        // Separate PCX with overlapping crops (no single covering region -> synthetic base).
+        let r_ov1 = Region { source: "strip.pcx".into(), rect: [0, 0, 40, 24], keyed: true, mask: None, palette: None };
+        let r_ov2 = Region { source: "strip.pcx".into(), rect: [16, 8, 40, 24], keyed: false, mask: None, palette: None };
+        let elements = [
+            Element::Image { region: r_whole_o.clone(), at: (0, 0), clip: [0, 0, 128, 96] },
+            Element::Image { region: r_whole_k.clone(), at: (64, 0), clip: [0, 0, 128, 96] },
+            Element::Image { region: r_sub_k.clone(), at: (4, 50), clip: [0, 0, 128, 96] },
+            Element::Image { region: r_sub_o.clone(), at: (40, 50), clip: [0, 0, 128, 96] },
+            Element::Image { region: r_ov1.clone(), at: (76, 50), clip: [0, 0, 128, 96] },
+            Element::Image { region: r_ov2.clone(), at: (84, 62), clip: [0, 0, 128, 96] },
+        ];
+        let mut art = ScreenArt::default();
+        art.add(&elements);
+
+        // Compile via both TOML description and direct Addition; verify exact parity.
+        let toml_text = art.description_with_backgrounds("transparent = [255]", "transparent = []", |_, _| String::new(), |_| Vec::new());
+        let keyed_opts: toml::Table = toml::from_str("transparent = [255]").unwrap();
+        let opaque_opts: toml::Table = toml::from_str("transparent = []").unwrap();
+        let mut add = render_desc::Addition::default();
+        art.addition_with_backgrounds(&mut add, &keyed_opts, &opaque_opts, |_, _| toml::Table::new(), |_| Vec::new());
+
+        let base = render_desc::Description::parse("grid = { layout = \"orthogonal\", step = [1, 1] }").unwrap();
+        let (mut c_toml, mut g_toml) = base.compile_growing(&IndexedUiLoader, 256, true).unwrap();
+        let (mut c_add, mut g_add) = base.compile_growing(&IndexedUiLoader, 256, true).unwrap();
+        let gr_toml = g_toml.grow(&c_toml, &toml_text, &IndexedUiLoader).unwrap();
+        let gr_add = g_add.grow_addition_parallel(&c_add, add, &IndexedUiLoader).unwrap();
+        c_toml.apply(&gr_toml);
+        c_add.apply(&gr_add);
+        assert_eq!(c_toml.sprite_names, c_add.sprite_names);
+        assert_eq!(c_toml.atlas.sprites, c_add.atlas.sprites);
+        assert_eq!(c_toml.atlas.index_pages, c_add.atlas.index_pages);
+
+        // Verify zero pixel duplication: all 4 `panel.pcx` regions share the exact same index-page origin (plus sub-rect offset)!
+        let s_wo = c_toml.atlas.sprites[c_toml.sprite(&region_sprite(&r_whole_o)).unwrap().0 as usize];
+        let s_wk = c_toml.atlas.sprites[c_toml.sprite(&region_sprite(&r_whole_k)).unwrap().0 as usize];
+        let s_sk = c_toml.atlas.sprites[c_toml.sprite(&region_sprite(&r_sub_k)).unwrap().0 as usize];
+        let s_so = c_toml.atlas.sprites[c_toml.sprite(&region_sprite(&r_sub_o)).unwrap().0 as usize];
+        assert_eq!((s_wk.page, s_wk.atlas_x, s_wk.atlas_y), (s_wo.page, s_wo.atlas_x, s_wo.atlas_y));
+        assert_ne!(s_wk.palette, s_wo.palette);
+        assert_eq!((s_sk.page, s_sk.atlas_x, s_sk.atlas_y), (s_wo.page, s_wo.atlas_x + 8, s_wo.atlas_y + 6));
+        assert_eq!(s_sk.palette, s_wk.palette);
+        assert_eq!((s_so.page, s_so.atlas_x, s_so.atlas_y), (s_wo.page, s_wo.atlas_x + 24, s_wo.atlas_y + 16));
+        assert_eq!(s_so.palette, s_wo.palette);
+        // Only 2 index blits total (one for `panel.pcx` 64x48, one for `strip.pcx` 56x32)!
+        assert_eq!(gr_toml.atlas.blits.len(), 2, "expected 2 whole-image blits instead of 6 per-crop blits");
+
+        // Compare rendered output pixel-for-pixel against an independent unaliased compilation (each region compiled alone).
+        let render_scene = |compiled: &Compiled| {
+            let mut world = compiled.world(1, 1, false, false);
+            world.free = sprites(&elements, compiled, 0).into_iter().map(|s| tile_render::PlacedSprite {
+                screen: s.screen,
+                view: Some(0),
+                after_pass: s.after_pass as usize,
+                phase: s.phase,
+                ticks_per_frame: s.ticks_per_frame,
+                blend: tile_render::Blend::from_scale_den(s.scale_den, s.tint),
+                clip: s.clip,
+                palette: s.palette,
+                ..tile_render::PlacedSprite::new(tile_render::SpriteSetId::from_raw(s.set), s.x, s.y)
+            }).collect();
+            tile_render::reference::render(&world, &compiled.atlas, &tile_render::Camera { cells: false, ..tile_render::Camera::new((128, 96)) }, 0, [9, 13, 19, 255])
+        };
+        let (mut c_solo, mut g_solo) = base.compile_growing(&IndexedUiLoader, 256, true).unwrap();
+        for e in &elements {
+            let mut one = ScreenArt::default();
+            one.add(std::slice::from_ref(e));
+            let t = one.description("transparent = [255]", "transparent = []", |_, _| String::new());
+            let gr = g_solo.grow(&c_solo, &t, &IndexedUiLoader).unwrap();
+            c_solo.apply(&gr);
+        }
+        assert_eq!(render_scene(&c_toml), render_scene(&c_solo), "aliased screen rendering must match unaliased bit-for-bit");
     }
 }
 

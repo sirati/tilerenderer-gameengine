@@ -44,6 +44,7 @@ pub(crate) struct Config {
 pub(crate) struct ArtSnapshot {
     pub base: u64,
     pub whole: Option<Arc<Compiled>>,
+    pub overlay: Option<Arc<render_desc::CompiledOverlay>>,
     pub growths: Vec<(u64, Arc<render_desc::Growth>)>,
     pub reserve: (u32, u32),
     pub target: u64,
@@ -89,6 +90,13 @@ pub(crate) enum Event {
         base: u64,
         through: u64,
         compiled: Arc<Compiled>,
+        cursor_art: Arc<crate::cursor::Art>,
+    },
+    GrowthCommitted {
+        base: u64,
+        through: u64,
+        growth: Arc<render_desc::Growth>,
+        preserves_prefix: bool,
         cursor_art: Arc<crate::cursor::Art>,
     },
     Presented {
@@ -359,6 +367,9 @@ struct State {
     compiled: Compiled,
     cursor_art: Arc<crate::cursor::Art>,
     whole_version: u64,
+    /// Generation of the immutable base atlas pages (`0..base_pages`) resident
+    /// on the GPU (preserved across overlays targeting that same base).
+    overlay_base_version: u64,
     assets_version: u64,
     compatible_from: u64,
     pending_art: Option<PendingArt>,
@@ -370,13 +381,33 @@ struct State {
     gpu_profile: Option<crate::profile::Profile>,
     /// Called just before each actual presentation ([`present_notify`]).
     notify_present: Option<PresentNotify>,
+    /// Wakes the worker loop immediately when async GPU upload buffers retire.
+    transfer_wake: Arc<dyn Fn() + Send + Sync>,
     pipeline_cache_path: Option<std::path::PathBuf>,
     pipeline_cache_hash: u64,
     pipeline_cache_saved: bool,
+    pipeline_cache_thread: Option<std::thread::JoinHandle<()>>,
     initial_atlas_reserve: (u32, u32),
     startup_transfer_budget: u64,
     growth_transfer_budget: u64,
     presented: bool,
+}
+
+const INTERACTIVE_VRAM_BUDGET: u64 = 16 * 1024 * 1024;
+
+enum ArtStep {
+    Idle,
+    Progressed,
+    CommittedWhole {
+        base: u64,
+        through: u64,
+    },
+    CommittedGrowth {
+        base: u64,
+        through: u64,
+        growth: Arc<render_desc::Growth>,
+        preserves_prefix: bool,
+    },
 }
 /// Cumulative application counters. Surface presentation is queued by the GPU
 /// actor; `presented` means its matching completion was committed by the UI.
@@ -502,7 +533,7 @@ fn frame_observation(frame: &Frame) -> String {
         sample,sprites,glyphs,bars,screen_commands,screen_glyphs,frame.markers.len(),cameras)
 }
 
-fn run(init: Init, shared: &Shared) -> Result<(), String> {
+fn run(init: Init, shared: &Arc<Shared>) -> Result<(), String> {
     let mut state = State::new(&init, shared)?;
     let gpu = state.gpu.as_ref().expect("initialized");
     shared.reply(Event::Ready {
@@ -538,23 +569,65 @@ fn run(init: Init, shared: &Shared) -> Result<(), String> {
         if let Some(art) = shared.art.take() {
             state.receive_art(&art);
         }
-        let (base, through) = (state.whole_version, state.assets_version);
         let art_started = Instant::now();
-        state.upload_art();
-        if let Some(error) = state.art_error.take() {
-            return Err(error);
+        // Before first presentation, loop greedily while transfer steps make
+        // immediate progress so startup atlases do not sleep 4 ms between
+        // chunks. Once presented, take at most one paced step per iteration.
+        let max_steps = if state.presented { 1 } else { 16 };
+        for _ in 0..max_steps {
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(art) = shared.art.take() {
+                state.receive_art(&art);
+            }
+            let step = state.upload_art();
+            if let Some(error) = state.art_error.take() {
+                return Err(error);
+            }
+            match step {
+                ArtStep::Idle => break,
+                ArtStep::Progressed => {
+                    if state.presented {
+                        break;
+                    }
+                }
+                ArtStep::CommittedWhole { base, through } => {
+                    state.gpu.as_mut().expect("initialized").world_version = None;
+                    shared.reply(Event::ArtCommitted {
+                        base,
+                        through,
+                        compiled: Arc::new(state.compiled.without_pixels()),
+                        cursor_art: state.cursor_art.clone(),
+                    });
+                    if state.presented {
+                        break;
+                    }
+                }
+                ArtStep::CommittedGrowth {
+                    base,
+                    through,
+                    growth,
+                    preserves_prefix,
+                } => {
+                    if !preserves_prefix {
+                        state.gpu.as_mut().expect("initialized").world_version = None;
+                    }
+                    shared.reply(Event::GrowthCommitted {
+                        base,
+                        through,
+                        growth: Arc::new(growth.without_pixels()),
+                        preserves_prefix,
+                        cursor_art: state.cursor_art.clone(),
+                    });
+                    if state.presented {
+                        break;
+                    }
+                }
+            }
         }
         if let Some(profile) = &mut state.profile {
             profile.add("art transfers", art_started.elapsed());
-        }
-        if (base, through) != (state.whole_version, state.assets_version) {
-            state.gpu.as_mut().expect("initialized").world_version = None;
-            shared.reply(Event::ArtCommitted {
-                base: state.whole_version,
-                through: state.assets_version,
-                compiled: Arc::new(state.compiled.without_pixels()),
-                cursor_art: state.cursor_art.clone(),
-            });
         }
         state.poll(shared)?;
         if let Some(frame) = shared.frames.take() {
@@ -582,7 +655,7 @@ fn run(init: Init, shared: &Shared) -> Result<(), String> {
                 }
                 complete_frame(frame, completion, shared);
                 if state.presented && !state.pipeline_cache_saved {
-                    state.save_pipeline_cache();
+                    state.spawn_save_pipeline_cache();
                     state.pipeline_cache_saved = true;
                 }
             }
@@ -599,7 +672,7 @@ fn run(init: Init, shared: &Shared) -> Result<(), String> {
         // This actor alone parks. The main event loop never waits for it.
         shared.wake.wait(Duration::from_millis(4));
     }
-    state.save_pipeline_cache();
+    state.save_pipeline_cache_blocking();
     Ok(())
 }
 /// Device timestamp gaps include presentation pacing, uploads and other queue
@@ -669,7 +742,7 @@ fn profile_gpu_frames(
 }
 
 impl State {
-    fn new(init: &Init, shared: &Shared) -> Result<Self, String> {
+    fn new(init: &Init, shared: &Arc<Shared>) -> Result<Self, String> {
         if init.bitmap && !cfg!(target_os = "macos") {
             return Err("bitmap diagnostic presentation requires macOS".into());
         }
@@ -759,6 +832,9 @@ impl State {
         );
         let software = init.bitmap || adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let mut renderer = TileRenderer::new(&device, config.format, init.shaders);
+        let wake_shared = Arc::clone(shared);
+        let transfer_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_shared.wake.ring());
+        renderer.set_transfer_wake(transfer_wake.clone());
         let pipeline_cache_path = init.pipeline_cache_path.clone().or_else(|| {
             std::env::var_os("TILE_RENDER_PIPELINE_CACHE")
                 .filter(|v| !v.is_empty())
@@ -808,6 +884,7 @@ impl State {
             compiled: init.initial.without_pixels(),
             cursor_art: Arc::new(crate::cursor::Art::of(&init.initial)),
             whole_version: init.base,
+            overlay_base_version: init.base,
             assets_version: init.through,
             compatible_from: init.through,
             pending_art: None,
@@ -822,16 +899,48 @@ impl State {
                 crate::profile::Profile::new("viewer GPU execution", Duration::from_secs(5))
             }),
             notify_present: Some(present_notify(init.window.clone())),
+            transfer_wake,
             pipeline_cache_path,
             pipeline_cache_hash,
             pipeline_cache_saved: false,
+            pipeline_cache_thread: None,
             initial_atlas_reserve: if init.base == 0 { init.initial_atlas_reserve } else { (0, 0) },
             startup_transfer_budget: init.startup_transfer_budget.max(ATLAS_PART),
             growth_transfer_budget: init.growth_transfer_budget.max(ATLAS_PART),
             presented: false,
         })
     }
-    fn save_pipeline_cache(&self) {
+    fn spawn_save_pipeline_cache(&mut self) {
+        let Some(path) = self.pipeline_cache_path.clone() else { return };
+        let Some(gpu) = &self.gpu else { return };
+        let Some(cache) = gpu.renderer.pipeline_cache().cloned() else { return };
+        let device = gpu.device.clone();
+        let hash = self.pipeline_cache_hash;
+        if let Some(prev) = self.pipeline_cache_thread.take() {
+            let _ = prev.join();
+        }
+        match std::thread::Builder::new()
+            .name("viewer-pipeline-cache".into())
+            .spawn(move || {
+                if let Err(error) =
+                    tile_render::gpu::save_pipeline_cache(&device, &cache, &path, hash)
+                {
+                    log::debug!(
+                        "viewer: failed to save pipeline cache {}: {error}",
+                        path.display()
+                    );
+                }
+            }) {
+            Ok(handle) => self.pipeline_cache_thread = Some(handle),
+            Err(error) => {
+                log::debug!("viewer: failed to spawn pipeline cache writer: {error}");
+            }
+        }
+    }
+    fn save_pipeline_cache_blocking(&mut self) {
+        if let Some(handle) = self.pipeline_cache_thread.take() {
+            let _ = handle.join();
+        }
         let Some(path) = &self.pipeline_cache_path else { return };
         let Some(gpu) = &self.gpu else { return };
         let Some(cache) = gpu.renderer.pipeline_cache() else { return };
@@ -850,13 +959,24 @@ impl State {
             return;
         }
         if current != art.base {
-            let Some(whole) = &art.whole else {
+            if let Some(overlay) = &art.overlay {
+                self.assets.set_overlay_with_fallback(
+                    overlay.clone(),
+                    art.whole.clone(),
+                    art.base,
+                    art.reserve.0,
+                    art.reserve.1,
+                );
+                self.assets.receive();
+                self.received_through = art.base;
+            } else if let Some(whole) = &art.whole {
+                self.assets
+                    .set_with_reserve(whole.clone(), art.base, art.reserve.0, art.reserve.1);
+                self.assets.receive();
+                self.received_through = art.base;
+            } else {
                 return;
-            };
-            self.assets
-                .set_with_reserve(whole.clone(), art.base, art.reserve.0, art.reserve.1);
-            self.assets.receive();
-            self.received_through = art.base;
+            }
         }
         for (version, growth) in &art.growths {
             if *version > self.received_through {
@@ -1034,12 +1154,14 @@ impl State {
             gpu.world_version = Some((frame.base, frame.world_version));
             gpu.renderer
                 .set_markers(&gpu.device, &gpu.queue, &frame.markers);
-            crate::apply_patches(
-                &mut gpu.renderer,
-                &gpu.queue,
-                &self.compiled,
-                frame.patches.iter(),
-            );
+            if !frame.patches.is_empty() {
+                crate::apply_patches(
+                    &mut gpu.renderer,
+                    &gpu.queue,
+                    &self.compiled,
+                    frame.patches.iter(),
+                );
+            }
         }
         gpu.renderer.set_host_tick_ms(frame.host_tick_ms);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -1130,13 +1252,30 @@ impl State {
         if let Some(d) = &mut self.diagnostics { d.report_if_due(frame, gpu); }
         Ok(completion)
     }
-    fn upload_art(&mut self) -> bool {
+    fn upload_art(&mut self) -> ArtStep {
         use tile_render::renderer::AtlasTransferError;
-        let Some(gpu) = self.gpu.as_mut() else {
-            return false;
+        let pacing_for = |presented: bool, startup: u64, growth: u64, software: bool| {
+            use tile_render::renderer::TransferPacing;
+            if software {
+                TransferPacing::coupled(ATLAS_PART)
+            } else if presented {
+                TransferPacing::interactive(growth, INTERACTIVE_VRAM_BUDGET)
+            } else {
+                TransferPacing::uncoupled(startup)
+            }
         };
+        let Some(gpu) = self.gpu.as_mut() else {
+            return ArtStep::Idle;
+        };
+        let pacing = pacing_for(
+            self.presented,
+            self.startup_transfer_budget,
+            self.growth_transfer_budget,
+            gpu.software,
+        );
+        let budget = pacing.cpu_budget;
         gpu.renderer.poll_atlas_transfers(&gpu.device);
-        let (version, whole) = self.assets.whole();
+        let (version, whole, overlay) = self.assets.whole_and_overlay();
         if self
             .pending_art
             .as_ref()
@@ -1154,23 +1293,59 @@ impl State {
                 // Dropping an in-flight preparer and immediately allocating
                 // another would conceal abandoned GPU arrays from the cap.
                 if !preparing.renderer.atlas_transfer_idle() {
-                    return false;
+                    return ArtStep::Idle;
                 }
                 self.preparing_art = None;
             }
         }
         if version != self.whole_version {
             if !gpu.renderer.atlas_transfer_idle() {
-                return false;
+                return ArtStep::Idle;
             }
             if self.preparing_art.is_none() {
-                let Some(compiled) = whole else { return false };
-                let mut preparing = PreparingArt::new(&gpu.renderer, version, compiled);
-                if self.initial_atlas_reserve != (0, 0) {
-                    preparing.reserve.0 = preparing.reserve.0.max(self.initial_atlas_reserve.0);
-                    preparing.reserve.1 = preparing.reserve.1.max(self.initial_atlas_reserve.1);
+                let mut preparing = if let Some(ov) = &overlay {
+                    let base_matches = ov.base_generation == self.overlay_base_version
+                        || (ov.overlay.base_pages == 0 && ov.overlay.base_index_pages == 0);
+                    if base_matches {
+                        match PreparingArt::new_overlay(
+                            &gpu.renderer,
+                            version,
+                            ov.clone(),
+                            whole.clone(),
+                        ) {
+                            Ok(p) => Some(p),
+                            Err(_) => whole
+                                .clone()
+                                .or_else(|| ov.materialize_standalone().map(Arc::new))
+                                .map(|c| PreparingArt::new(&gpu.renderer, version, c)),
+                        }
+                    } else {
+                        whole
+                            .clone()
+                            .or_else(|| ov.materialize_standalone().map(Arc::new))
+                            .map(|c| PreparingArt::new(&gpu.renderer, version, c))
+                    }
+                } else {
+                    whole
+                        .clone()
+                        .map(|c| PreparingArt::new(&gpu.renderer, version, c))
+                };
+                if preparing.is_none() {
+                    if let Some(ov) = &overlay {
+                        self.art_error = Some(format!(
+                            "overlay atlas {} requires base {} (active base {})",
+                            version, ov.base_generation, self.overlay_base_version
+                        ));
+                    }
+                    return ArtStep::Idle;
                 }
-                self.preparing_art = Some(preparing);
+                let p = preparing.as_mut().expect("checked above");
+                p.set_transfer_wake(self.transfer_wake.clone());
+                if self.initial_atlas_reserve != (0, 0) {
+                    p.reserve.0 = p.reserve.0.max(self.initial_atlas_reserve.0);
+                    p.reserve.1 = p.reserve.1.max(self.initial_atlas_reserve.1);
+                }
+                self.preparing_art = preparing;
             }
             let preparing = self.preparing_art.as_mut().expect("created above");
             if preparing.failed {
@@ -1180,30 +1355,24 @@ impl State {
                     && preparing.renderer.atlas_resident_bytes() > 0
                 {
                     preparing.renderer = gpu.renderer.atlas_preparer();
+                    preparing.renderer.set_transfer_wake(self.transfer_wake.clone());
                 }
-                return false;
+                return ArtStep::Idle;
             }
             let target = self.target;
-            let budget = if gpu.software {
-                ATLAS_PART
-            } else if self.presented {
-                self.growth_transfer_budget
-            } else {
-                self.startup_transfer_budget
-            };
-            let ready = match preparing.advance_with_budget(
+            let (bytes, ready) = match preparing.advance_with_pacing(
                 &gpu.device,
                 &gpu.queue,
                 &gpu.renderer,
                 &mut self.assets,
                 target,
-                budget,
+                pacing,
             ) {
                 Ok((bytes, ready)) => {
                     if let Some(profile) = &mut self.profile {
                         profile.count("art transfer bytes", bytes as usize);
                     }
-                    ready
+                    (bytes, ready)
                 }
                 Err(e) => {
                     log::error!(
@@ -1216,16 +1385,16 @@ impl State {
                     preparing.failed = true;
                     self.art_error =
                         Some(format!("replacement atlas {} failed: {e}", preparing.base));
-                    return false;
+                    return ArtStep::Idle;
                 }
             };
             if !ready {
-                return false;
+                return if bytes > 0 { ArtStep::Progressed } else { ArtStep::Idle };
             }
             // A replacement published from here on is taken next frame.
             if self.assets.generation() != version {
                 preparing.cancel(&gpu.queue);
-                return false;
+                return ArtStep::Idle;
             }
             match gpu.renderer.adopt_prepared_atlas(
                 &gpu.device,
@@ -1233,7 +1402,7 @@ impl State {
                 &mut preparing.renderer,
             ) {
                 Ok(()) => {}
-                Err(AtlasTransferError::Busy) => return false,
+                Err(AtlasTransferError::Busy) => return ArtStep::Idle,
                 Err(e) => {
                     log::error!(
                         "viewer: replacement art {} could not be activated: {e}",
@@ -1243,35 +1412,47 @@ impl State {
                     preparing.failed = true;
                     self.art_error =
                         Some(format!("replacement atlas {} failed: {e}", preparing.base));
-                    return false;
+                    return ArtStep::Idle;
                 }
             }
             let prepared = self.preparing_art.take().expect("adopted above");
-            self.cursor_art = Arc::new(crate::cursor::Art::of(&prepared.whole));
+            let was_overlay = prepared.overlay.is_some();
+            self.cursor_art = match &prepared.whole {
+                Some(w) => Arc::new(crate::cursor::Art::of(w)),
+                None => match &prepared.overlay {
+                    Some(ov) => Arc::new(crate::cursor::Art::of_overlay(
+                        &prepared.compiled,
+                        &ov.overlay,
+                        &self.compiled,
+                        &self.cursor_art,
+                    )),
+                    None => self.cursor_art.clone(),
+                },
+            };
             self.compiled = prepared.compiled;
+            if !was_overlay {
+                self.overlay_base_version = version;
+            }
             self.whole_version = version;
             self.assets_version = prepared.through;
             self.compatible_from = prepared.through;
             self.initial_atlas_reserve = (0, 0);
             self.assets.uploaded(version, prepared.through);
             log::info!(
-                "viewer: new assets through generation {} ({} sprites, prepared over {} ms in {} frames)",
+                "viewer: new {}assets through generation {} ({} sprites, prepared over {} ms in {} frames)",
+                if was_overlay { "overlay " } else { "" },
                 prepared.through,
                 self.compiled.sprite_names.len(),
                 prepared.since.elapsed().as_millis(),
                 prepared.frames
             );
-            return true;
+            return ArtStep::CommittedWhole {
+                base: version,
+                through: prepared.through,
+            };
         }
         // Growth of the drawable whole keeps existing ids usable, so it
         // can continue using the renderer's single-candidate transfer path.
-        let budget = if gpu.software {
-            ATLAS_PART
-        } else if self.presented {
-            self.growth_transfer_budget
-        } else {
-            self.startup_transfer_budget
-        };
         if self.pending_art.is_none() {
             if let Some((generation, growth)) = self.assets.take_growth_coalesced(version, budget) {
                 let reserve = self.assets.take_reserve(version).unwrap_or_default();
@@ -1291,7 +1472,7 @@ impl State {
             }
         }
         let Some(p) = self.pending_art.as_mut().filter(|p| !p.failed) else {
-            return false;
+            return ArtStep::Idle;
         };
         if !p.started {
             match gpu
@@ -1299,7 +1480,7 @@ impl State {
                 .begin_atlas_transfer_with_batch(&gpu.device, p.payload.source(), (0, 0), p.reserve, budget)
             {
                 Ok(()) => p.started = true,
-                Err(AtlasTransferError::Busy) => return false,
+                Err(AtlasTransferError::Busy) => return ArtStep::Idle,
                 Err(e) => {
                     log::error!(
                         "viewer: cannot prepare atlas generation {}: {e}",
@@ -1308,27 +1489,27 @@ impl State {
                     render_errors::report(render_errors::Kind::Atlas, "atlas generation could not be prepared", format_args!("generation {}: {e}", p.payload.base()));
                     p.failed = true;
                     self.art_error = Some(format!("atlas {} failed: {e}", p.payload.base()));
-                    return false;
+                    return ArtStep::Idle;
                 }
             }
         }
         p.frames += 1;
-        let ready = match gpu.renderer.advance_atlas_transfer(
+        let (bytes, ready) = match gpu.renderer.advance_atlas_transfer_paced(
             &gpu.device,
             &gpu.queue,
             p.payload.source(),
-            budget,
+            pacing,
         ) {
             Ok(progress) => {
                 if let Some(profile) = &mut self.profile {
                     profile.count("art transfer bytes", progress.bytes as usize);
                 }
-                progress.ready
+                (progress.bytes, progress.ready)
             }
             Err(AtlasTransferError::Invalidated) => {
                 gpu.renderer.cancel_atlas_transfer(&gpu.queue);
                 p.started = false;
-                return false;
+                return ArtStep::Idle;
             }
             Err(e) => {
                 log::error!(
@@ -1339,27 +1520,28 @@ impl State {
                 gpu.renderer.cancel_atlas_transfer(&gpu.queue);
                 p.failed = true;
                 self.art_error = Some(format!("atlas {} failed: {e}", p.payload.base()));
-                false
+                return ArtStep::Idle;
             }
         };
         if !ready {
-            return false;
+            return if bytes > 0 { ArtStep::Progressed } else { ArtStep::Idle };
         }
         if self.assets.generation() != version {
             gpu.renderer.cancel_atlas_transfer(&gpu.queue);
             self.pending_art = None;
-            return false;
+            return ArtStep::Idle;
         }
         let committed = gpu.renderer.commit_atlas_transfer(&gpu.device, &gpu.queue);
         if !committed {
-            return false;
+            return ArtStep::Idle;
         }
         let p = self.pending_art.take().expect("committed transfer");
         match p.payload {
             PendingArtPayload::Growth {
                 version, growth, ..
             } => {
-                if !self.compiled.apply_with_prefix_check(&growth) {
+                let preserves_prefix = self.compiled.apply_with_prefix_check(&growth);
+                if !preserves_prefix {
                     self.compatible_from = version;
                 }
                 self.assets_version = version;
@@ -1372,7 +1554,12 @@ impl State {
                     p.frames,
                     self.compiled.atlas.sprites.len()
                 );
-                true
+                ArtStep::CommittedGrowth {
+                    base: self.whole_version,
+                    through: version,
+                    growth,
+                    preserves_prefix,
+                }
             }
             PendingArtPayload::Reserve { .. } => {
                 let (rgba, index) = gpu.renderer.atlas_room();
@@ -1381,10 +1568,10 @@ impl State {
                     p.since.elapsed().as_millis(),
                     p.frames
                 );
-                false
+                ArtStep::Progressed
             }
-            PendingArtPayload::Whole { .. } => {
-                unreachable!("whole replacements use a separate preparer")
+            PendingArtPayload::Whole { .. } | PendingArtPayload::Overlay { .. } => {
+                unreachable!("whole and overlay replacements use a separate preparer")
             }
         }
     }
@@ -1828,13 +2015,15 @@ mod tests {
             diagnostics: None, gpu: None,
             assets: ArtInbox::new(Assets::new(compiled.clone())),
             compiled: compiled.without_pixels(), cursor_art: Arc::default(),
-            whole_version: 1, assets_version: 1, compatible_from: 1,
+            whole_version: 1, overlay_base_version: 1, assets_version: 1, compatible_from: 1,
             pending_art: None, preparing_art: None, target: 1,
             received_through: 1, art_error: None, profile: None, gpu_profile: None,
             notify_present: None,
+            transfer_wake: Arc::new(|| {}),
             pipeline_cache_path: None,
             pipeline_cache_hash: 0,
             pipeline_cache_saved: false,
+            pipeline_cache_thread: None,
             initial_atlas_reserve: (0, 0),
             startup_transfer_budget: ATLAS_PART,
             growth_transfer_budget: ATLAS_PART,
@@ -1845,7 +2034,7 @@ mod tests {
     #[test]
     fn replayed_art_snapshots_admit_capacity_once_without_queueing_it_each_frame() {
         let mut state = cpu_art_state();
-        let snapshot = ArtSnapshot { base: 1, whole: None, growths: Vec::new(), reserve: (1, 147), target: 1 };
+        let snapshot = ArtSnapshot { base: 1, whole: None, overlay: None, growths: Vec::new(), reserve: (1, 147), target: 1 };
         state.receive_art(&snapshot);
         assert_eq!(state.assets.take_reserve(1), Some((1, 147)));
         for _ in 0..1000 {
@@ -1858,7 +2047,7 @@ mod tests {
     #[test]
     fn in_flight_retry_or_failure_keeps_its_capacity_without_duplicate_admission() {
         let mut state = cpu_art_state();
-        let snapshot = ArtSnapshot { base: 1, whole: None, growths: Vec::new(), reserve: (1, 147), target: 1 };
+        let snapshot = ArtSnapshot { base: 1, whole: None, overlay: None, growths: Vec::new(), reserve: (1, 147), target: 1 };
         state.receive_art(&snapshot);
         let capacity = state.assets.take_reserve(1).unwrap();
         state.pending_art = Some(PendingArt::new(PendingArtPayload::Reserve { base: 1 }, capacity));
@@ -1880,10 +2069,10 @@ mod tests {
     #[test]
     fn replacement_capacity_is_independent_and_old_snapshots_cannot_restore_it() {
         let mut state = cpu_art_state();
-        let old = ArtSnapshot { base: 1, whole: None, growths: Vec::new(), reserve: (1, 147), target: 1 };
+        let old = ArtSnapshot { base: 1, whole: None, overlay: None, growths: Vec::new(), reserve: (1, 147), target: 1 };
         state.receive_art(&old);
         assert_eq!(state.assets.take_reserve(1), Some((1, 147)));
-        let replacement = ArtSnapshot { base: 2, whole: Some(compiled()), growths: Vec::new(), reserve: (0, 3), target: 2 };
+        let replacement = ArtSnapshot { base: 2, whole: Some(compiled()), overlay: None, growths: Vec::new(), reserve: (0, 3), target: 2 };
         state.receive_art(&replacement);
         assert_eq!(state.assets.take_reserve(2), Some((0, 3)));
         state.receive_art(&old);
@@ -1944,6 +2133,7 @@ mod tests {
                     compiled: compiled.without_pixels(),
                     cursor_art: Arc::default(),
                     whole_version: 1,
+                    overlay_base_version: 1,
                     assets_version: 1,
                     compatible_from: 1,
                     pending_art: None,
@@ -1954,9 +2144,11 @@ mod tests {
                     profile: None,
                     gpu_profile: None,
                     notify_present: None,
+                    transfer_wake: Arc::new(|| {}),
                     pipeline_cache_path: None,
                     pipeline_cache_hash: 0,
                     pipeline_cache_saved: false,
+                    pipeline_cache_thread: None,
                     initial_atlas_reserve: (0, 0),
                     startup_transfer_budget: ATLAS_PART,
                     growth_transfer_budget: ATLAS_PART,
@@ -2084,6 +2276,7 @@ mod tests {
                         state.receive_art(&ArtSnapshot {
                             base: 2,
                             whole: Some(compiled.clone()),
+                            overlay: None,
                             growths: vec![],
                             reserve: (0, 0),
                             target: 2,
@@ -2106,6 +2299,259 @@ mod tests {
         let (owner, pixels) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_ne!(caller, owner);
         assert_eq!(pixels, vec![0x182838; 16]);
+    }
+
+    #[test]
+    fn growth_committed_events_deliver_fifo_and_preserve_gpu_world_and_frame_reuse() {
+        // Verify consecutive GrowthCommitted deltas stay strictly FIFO (never coalesced by Latest).
+        let sh = shared(Arc::new(|| {}));
+        sh.reply(Event::GrowthCommitted {
+            base: 1,
+            through: 2,
+            growth: Arc::new(render_desc::Growth::default()),
+            preserves_prefix: true,
+            cursor_art: Arc::default(),
+        });
+        sh.reply(Event::GrowthCommitted {
+            base: 1,
+            through: 3,
+            growth: Arc::new(render_desc::Growth::default()),
+            preserves_prefix: true,
+            cursor_art: Arc::default(),
+        });
+        let drained = sh.drain();
+        let throughs: Vec<u64> = drained
+            .iter()
+            .filter_map(|e| match e {
+                Event::GrowthCommitted { through, .. } => Some(*through),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(throughs, vec![2, 3], "incremental GrowthCommitted events must never be dropped");
+
+        // Real headless GPU verification:
+        // 1. Static frames with empty patches preserve `renderer.reused() == true`.
+        // 2. Append-only growth emits CommittedGrowth with preserves_prefix=true and preserves gpu.world_version.
+        // 3. Differential overlay prepares via atlas_overlay_preparer() and keeps overlay_base_version.
+        struct MemLoader {
+            alt: bool,
+        }
+        impl render_desc::ImageLoader for MemLoader {
+            fn identity(&self, source: &str, _: &toml::Table) -> String {
+                if source == "b.pcx" && self.alt {
+                    "b.pcx:v2".into()
+                } else {
+                    format!("{source}:v1")
+                }
+            }
+            fn load(&self, source: &str, _: &toml::Table) -> Result<Vec<tile_render::RgbaImage>, String> {
+                let c = match (source, self.alt) {
+                    ("a.pcx", _) => [10, 20, 30, 255],
+                    ("b.pcx", false) => [40, 50, 60, 255],
+                    ("b.pcx", true) => [200, 100, 50, 255],
+                    ("c.pcx", _) => [70, 80, 90, 255],
+                    _ => [255, 0, 255, 255],
+                };
+                Ok(vec![tile_render::RgbaImage::from_fn(8, 8, |_, _| c)])
+            }
+        }
+        let base_desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [8, 8] }\n\
+             [images.dyn]\nsource = 'solid:1,2,3,255:4x4'\n\
+             [images.a]\nsource = 'a.pcx'\n\
+             [images.b]\nsource = 'b.pcx'\n\
+             [sheets.dyn]\nimage = 'dyn'\ncell = [4, 4]\n\
+             [sheets.a]\nimage = 'a'\ncell = [8, 8]\n\
+             [sheets.b]\nimage = 'b'\ncell = [8, 8]\n",
+        )
+        .unwrap();
+        let (base_c, mut base_g) = base_desc.compile_growing(&MemLoader { alt: false }, 256, true).unwrap();
+        let base_c = Arc::new(base_c);
+        let growth_add = "[images.c]\nsource = 'c.pcx'\n[sheets.c]\nimage = 'c'\ncell = [8, 8]\n";
+        let growth = Arc::new(base_g.grow(&base_c, growth_add, &MemLoader { alt: false }).unwrap());
+        let mut overlay = base_desc
+            .compile_overlay_from_base(&base_c, &base_g, &MemLoader { alt: true }, 256, 2)
+            .unwrap();
+        overlay.base_generation = 1;
+        let overlay = Arc::new(overlay);
+
+        let headless = tile_render::Headless::new().expect("GPU test requires an available adapter");
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 8,
+            height: 8,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let bitmap = BitmapTarget::new(&headless.device, &config).unwrap();
+        let mut renderer = TileRenderer::new(&headless.device, config.format, crate::SHADERS);
+        let wake_hits = Arc::new(AtomicU64::new(0));
+        let wake_counter = wake_hits.clone();
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        });
+        renderer.set_transfer_wake(wake_fn.clone());
+        renderer.set_atlas(&headless.device, &headless.queue, &base_c.atlas);
+        let mut state = State {
+            diagnostics: None,
+            gpu: Some(Gpu {
+                surface: None,
+                device: headless.device,
+                queue: headless.queue,
+                config,
+                renderer,
+                bitmap: Some(bitmap),
+                software: false,
+                done: Arc::new(AtomicBool::new(true)),
+                world_version: None,
+                present_modes: vec![wgpu::PresentMode::Fifo],
+                config_revision: 0,
+                instance: None,
+                surface_lost: false,
+                recovery_requested: false,
+            }),
+            assets: ArtInbox::new(Assets::new(base_c.clone())),
+            compiled: base_c.without_pixels(),
+            cursor_art: Arc::default(),
+            whole_version: 1,
+            overlay_base_version: 1,
+            assets_version: 1,
+            compatible_from: 1,
+            pending_art: None,
+            preparing_art: None,
+            target: 1,
+            received_through: 1,
+            art_error: None,
+            profile: None,
+            gpu_profile: None,
+            notify_present: None,
+            transfer_wake: wake_fn,
+            pipeline_cache_path: None,
+            pipeline_cache_hash: 0,
+            pipeline_cache_saved: false,
+            pipeline_cache_thread: None,
+            initial_atlas_reserve: (0, 0),
+            startup_transfer_budget: ATLAS_PART,
+            growth_transfer_budget: ATLAS_PART,
+            presented: false,
+        };
+        let shared = shared(Arc::new(|| {}));
+        let wait_bitmap = |state: &mut State, shared: &Shared| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                state.poll(shared).unwrap();
+                if shared.drain().into_iter().any(|e| matches!(e, Event::Bitmap { .. })) {
+                    return;
+                }
+                assert!(Instant::now() < until, "bitmap readback timeout");
+                std::thread::yield_now();
+            }
+        };
+
+        let mut scene = scene::Scene::default();
+        scene.views.push(scene::ViewState {
+            id: 0,
+            view: scene::View { viewport: (8, 8), ..Default::default() },
+            overlay: vec![scene::FreeSprite {
+                set: base_c.set("dyn/0").unwrap().0.raw(),
+                screen: true,
+                ..Default::default()
+            }],
+        });
+        let world = Arc::new(crate::scene_world(&base_c, &scene));
+        let patch = scene::Patch { sprite: "dyn/0".into(), width: 4, height: 4, rgba: vec![12; 64] };
+        let mut f1 = frame(1);
+        f1.world = Some(world.clone());
+        f1.world_version = 1;
+        f1.replace_world = true;
+        f1.cameras = vec![Camera::new((8, 8))];
+        f1.patches = vec![patch];
+        assert!(state.draw(&f1, &shared).unwrap().is_none());
+        wait_bitmap(&mut state, &shared);
+
+        // Static frame 2 with empty patches MUST reuse the cached GPU picture!
+        let mut f2 = frame(2);
+        f2.world = Some(world.clone());
+        f2.world_version = 2;
+        f2.previous_world_version = 1;
+        f2.replace_world = false;
+        f2.dirty = Dirty::None;
+        f2.free_changed = false;
+        f2.cameras = vec![Camera::new((8, 8))];
+        f2.patches = vec![];
+        assert!(state.draw(&f2, &shared).unwrap().is_none());
+        assert!(
+            state.gpu.as_ref().unwrap().renderer.reused(),
+            "static frame with empty patches must achieve 100% GPU frame reuse"
+        );
+        wait_bitmap(&mut state, &shared);
+
+        // Append-only growth must emit CommittedGrowth with preserves_prefix=true and keep gpu.world_version!
+        let world_ver_before = state.gpu.as_ref().unwrap().world_version;
+        state.receive_art(&ArtSnapshot {
+            base: 1,
+            whole: None,
+            overlay: None,
+            growths: vec![(2, growth)],
+            reserve: (0, 0),
+            target: 2,
+        });
+        let mut committed_growth = None;
+        for _ in 0..64 {
+            match state.upload_art() {
+                ArtStep::CommittedGrowth { base, through, growth, preserves_prefix } => {
+                    committed_growth = Some((base, through, growth, preserves_prefix));
+                    break;
+                }
+                _ => {
+                    let gpu = state.gpu.as_ref().unwrap();
+                    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                }
+            }
+        }
+        let (g_base, g_through, g_val, preserves_prefix) =
+            committed_growth.expect("growth must commit");
+        assert_eq!((g_base, g_through), (1, 2));
+        assert!(preserves_prefix);
+        assert!(!g_val.atlas.blits.is_empty());
+        assert!(g_val.without_pixels().atlas.blits.is_empty());
+        assert_eq!(
+            state.gpu.as_ref().unwrap().world_version,
+            world_ver_before,
+            "prefix-preserving growth must preserve gpu.world_version"
+        );
+
+        // Differential overlay prepares via atlas_overlay_preparer and keeps overlay_base_version == 1.
+        state.receive_art(&ArtSnapshot {
+            base: 3,
+            whole: None,
+            overlay: Some(overlay),
+            growths: vec![],
+            reserve: (0, 0),
+            target: 3,
+        });
+        let mut committed_overlay = false;
+        for _ in 0..64 {
+            match state.upload_art() {
+                ArtStep::CommittedWhole { base, through } => {
+                    assert_eq!((base, through), (3, 3));
+                    committed_overlay = true;
+                    break;
+                }
+                _ => {
+                    let gpu = state.gpu.as_ref().unwrap();
+                    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                }
+            }
+        }
+        assert!(committed_overlay, "overlay must prepare and adopt cleanly");
+        assert_eq!(state.whole_version, 3);
+        assert_eq!(state.overlay_base_version, 1, "overlay keeps immutable base version 1");
+        assert!(wake_hits.load(Ordering::Relaxed) > 0, "transfer_wake must fire on async upload completion");
     }
 }
 

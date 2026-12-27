@@ -743,7 +743,7 @@ dependencies = [
 [[package]]
 name = "gpu-text"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "thiserror 2.0.21",
  "tile-render-shared",
@@ -765,7 +765,7 @@ dependencies = [
 [[package]]
 name = "handoff"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -1987,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "render-errors"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "handoff",
  "log",
@@ -2202,7 +2202,7 @@ dependencies = [
 [[package]]
 name = "shader-build"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "cargo-gpu-install",
 ]
@@ -2450,7 +2450,7 @@ dependencies = [
 [[package]]
 name = "tile-render"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "bytemuck",
  "gpu-text",
@@ -2465,7 +2465,7 @@ dependencies = [
 [[package]]
 name = "tile-render-shared"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "bytemuck",
 ]
@@ -3027,7 +3027,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "android_system_properties",
  "arrayvec",

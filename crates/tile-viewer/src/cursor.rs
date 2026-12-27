@@ -141,6 +141,65 @@ impl Art {
         Self { images, capture, blank, arrow, busy, badge_frames, badges }
     }
 
+    /// Cursor art for a differential overlay compile: extracts any cursor
+    /// frames placed on overlay pages directly from `overlay.blits`, and
+    /// reuses unchanged base cursor bitmaps from `(base_compiled, base_art)`.
+    pub(crate) fn of_overlay(
+        compiled: &Compiled,
+        overlay: &tile_render::AtlasOverlay,
+        base_compiled: &Compiled,
+        base_art: &Art,
+    ) -> Self {
+        let mut images = HashMap::new();
+        let mut blank = std::collections::HashSet::new();
+        for (name, set) in compiled.sets_with_prefix(KEPT_SETS) {
+            if let Some(img) = overlay_image_frame(compiled, overlay, set, 0) {
+                if img.rgba.chunks_exact(4).any(|p| p[3] != 0) {
+                    images.insert(set.raw(), img);
+                } else {
+                    blank.insert(set.raw());
+                }
+            } else if let Some((old_set, _)) = base_compiled.set(name) {
+                if let Some(img) = base_art.images.get(&old_set.raw()) {
+                    images.insert(set.raw(), img.clone());
+                } else if base_art.blank.contains(&old_set.raw()) {
+                    blank.insert(set.raw());
+                }
+            } else if empty_frame(compiled, set) {
+                blank.insert(set.raw());
+            }
+        }
+        let capture = compiled.sets_with_prefix(CAPTURE_SPRITES).map(|(_, s)| s.raw()).next();
+        let arrow = compiled.set(crate::snap::ARROW_SPRITE).map(|(s, _)| s.raw()).filter(|s| images.contains_key(s));
+        let mut add = |image: Image| {
+            let mut id = u32::MAX;
+            while images.contains_key(&id) { id -= 1; }
+            images.insert(id, image);
+            id
+        };
+        let mut busy_imgs: Vec<Image> = compiled.set(scene::loading_cursor::SET)
+            .map(|(set, _)| (0..scene::loading_cursor::FRAME_COUNT).map_while(|k| overlay_image_frame(compiled, overlay, set, k)).collect())
+            .unwrap_or_default();
+        if busy_imgs.is_empty() {
+            busy_imgs = base_art.busy.iter().filter_map(|id| base_art.images.get(id).cloned()).collect();
+        }
+        let busy: Vec<_> = if busy_imgs.iter().all(|f| f.rgba.chunks_exact(4).all(|p| p[3] == 0)) {
+            Vec::new()
+        } else {
+            busy_imgs.into_iter().map(&mut add).collect()
+        };
+        let mut badge_imgs: Vec<Image> = compiled.set(BADGE_SPRITES)
+            .map(|(set, _)| (0..scene::loading_cursor::FRAME_COUNT).map_while(|k| overlay_image_frame(compiled, overlay, set, k)).collect())
+            .unwrap_or_default();
+        if badge_imgs.is_empty() {
+            badge_imgs = base_art.badge_frames.iter().filter_map(|id| base_art.images.get(id).cloned()).collect();
+        }
+        let badge_frames: Vec<_> = badge_imgs.into_iter().map(&mut add).collect();
+        let badge_set = compiled.set(BADGE_SPRITES).map(|(s, _)| s.raw());
+        let badges = pointer_badges(&images, &badge_frames, badge_set);
+        Self { images, capture, blank, arrow, busy, badge_frames, badges }
+    }
+
     /// The cursor to show for the driver's `cursor`: a sprite that shows
     /// nothing (the game hides its pointer that way, e.g. while it waits
     /// for a go-to target) becomes the arrow, so that the pointer never
@@ -410,6 +469,75 @@ fn image_frame(compiled: &Compiled, set: SpriteSetId, frame: u32) -> Option<Imag
         out
     };
     Some(Image {
+        rgba,
+        size: (s.width as u16, s.height as u16),
+        hotspot: hotspot((s.anchor_x, s.anchor_y), (s.width, s.height)),
+    })
+}
+
+/// Extracts frame `frame` of `set` from an [`tile_render::AtlasOverlay`]'s
+/// blits when the sprite resides on an overlay page (`>= base_pages`).
+fn overlay_image_frame(
+    compiled: &Compiled,
+    overlay: &tile_render::AtlasOverlay,
+    set: SpriteSetId,
+    frame: u32,
+) -> Option<Image> {
+    let id = compiled.sets.frame(set, frame)?;
+    let s = overlay.sprites.get(id.0 as usize)?;
+    if s.width == 0 || s.height == 0 || s.width > 256 || s.height > 256 {
+        return None;
+    }
+    let is_rgba = s.palette == 0;
+    if is_rgba && s.page < overlay.base_pages {
+        return None;
+    }
+    if !is_rgba && s.page < overlay.base_index_pages {
+        return None;
+    }
+    let mut rgba = vec![0u8; (s.width * s.height * 4) as usize];
+    let mut touched = false;
+    let row = (s.palette * tile_render::PALETTE_SIZE) as usize;
+    for b in &overlay.blits {
+        if b.page != s.page {
+            continue;
+        }
+        match (&b.pixels, is_rgba) {
+            (tile_render::BlitPixels::Rgba(img), true) => {
+                let x0 = s.atlas_x.max(b.x);
+                let y0 = s.atlas_y.max(b.y);
+                let x1 = (s.atlas_x + s.width).min(b.x + img.width);
+                let y1 = (s.atlas_y + s.height).min(b.y + img.height);
+                if x0 >= x1 || y0 >= y1 { continue; }
+                touched = true;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = img.get(x - b.x, y - b.y);
+                        let di = (((y - s.atlas_y) * s.width + (x - s.atlas_x)) * 4) as usize;
+                        rgba[di..di + 4].copy_from_slice(&p);
+                    }
+                }
+            }
+            (tile_render::BlitPixels::Index(img), false) => {
+                let x0 = s.atlas_x.max(b.x);
+                let y0 = s.atlas_y.max(b.y);
+                let x1 = (s.atlas_x + s.width).min(b.x + img.width);
+                let y1 = (s.atlas_y + s.height).min(b.y + img.height);
+                if x0 >= x1 || y0 >= y1 { continue; }
+                touched = true;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = img.get(x - b.x, y - b.y) as usize;
+                        let c = overlay.palettes.get(row + idx).copied().unwrap_or(0).to_le_bytes();
+                        let di = (((y - s.atlas_y) * s.width + (x - s.atlas_x)) * 4) as usize;
+                        rgba[di..di + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    touched.then(|| Image {
         rgba,
         size: (s.width as u16, s.height as u16),
         hotspot: hotspot((s.anchor_x, s.anchor_y), (s.width, s.height)),

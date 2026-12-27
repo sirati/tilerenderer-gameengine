@@ -1,17 +1,19 @@
 //! Fast compact UTF-8 wire representation for [`crate::Addition`]
-//! (`#!rd-fast-v1\n`), eliminating the 1–3 MiB TOML serialization and
-//! `toml::from_str` deserialization overhead during preload and dynamic asset
-//! growth while staying 100% compatible with plain TOML additions.
+//! (`#!rd-fast-v1\n`) and [`crate::Description`] (`#!rd-fast-v2\n`),
+//! eliminating multi-MiB TOML serialization and `toml::from_str`
+//! deserialization overhead during startup, scenario switches, preload, and
+//! dynamic asset growth while staying 100% compatible with plain TOML.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::{
-    Addition, BlendDesc, DescError, FontDesc, FontSheetDesc, ImageDesc, PaletteDesc, SampleFrom,
-    Sampling, SetDesc, SheetDesc, SheetScaling,
+    Addition, BlendDesc, DescError, Description, FontDesc, FontSheetDesc, GridDesc, ImageDesc,
+    LayerDesc, LayoutDesc, PaletteDesc, SampleFrom, Sampling, SetDesc, SheetDesc, SheetScaling,
 };
 
 pub const FAST_ADDITION_MAGIC: &str = "#!rd-fast-v1\n";
+pub const FAST_DESCRIPTION_MAGIC: &str = "#!rd-fast-v2\n";
 
 fn escape_field(s: &str, out: &mut String) {
     for ch in s.chars() {
@@ -69,6 +71,7 @@ fn sampling_code(s: Sampling) -> u8 {
     match s {
         Sampling::Nearest => 0,
         Sampling::UiBackground => 1,
+        Sampling::SubpixelDualMask => 2,
     }
 }
 
@@ -76,6 +79,7 @@ fn parse_sampling(s: &str) -> Result<Sampling, String> {
     match s {
         "0" => Ok(Sampling::Nearest),
         "1" => Ok(Sampling::UiBackground),
+        "2" => Ok(Sampling::SubpixelDualMask),
         _ => Err(format!("bad sampling {s:?}")),
     }
 }
@@ -347,13 +351,110 @@ pub(crate) fn encode_fast(addition: &Addition) -> String {
             + addition.sets.len() * 48,
     );
     out.push_str(FAST_ADDITION_MAGIC);
+    encode_addition_sections(
+        &addition.images,
+        &addition.sheets,
+        &addition.font_sheets,
+        &addition.sets,
+        &addition.fonts,
+        &addition.palettes,
+        &mut out,
+    );
+    out
+}
+
+/// Encodes a full `Description` in the compact `#!rd-fast-v2` UTF-8 wire format.
+pub(crate) fn encode_fast_description(desc: &Description) -> String {
+    let mut out = String::with_capacity(
+        256 + desc.layers.len() * 96
+            + desc.images.len() * 64
+            + desc.sheets.len() * 64
+            + desc.font_sheets.len() * 4096
+            + desc.sets.len() * 48,
+    );
+    out.push_str(FAST_DESCRIPTION_MAGIC);
+    let layout_code = match desc.grid.layout {
+        LayoutDesc::Orthogonal => 0u8,
+        LayoutDesc::Staggered => 1u8,
+    };
+    let _ = write!(out, "G\t{layout_code}\t{},{}\t", desc.grid.step[0], desc.grid.step[1]);
+    if let Some(bits) = desc.grid.color_bits {
+        push_u64(&mut out, u64::from(bits));
+    }
+    out.push('\t');
+    push_u64(&mut out, u64::from(desc.largest));
+    out.push('\n');
+    if !desc.loader.is_empty() {
+        out.push_str("LD\t");
+        encode_options(&desc.loader, &mut out);
+        out.push('\n');
+    }
+    if !desc.blank_loader.is_empty() {
+        out.push_str("BL\t");
+        encode_options(&desc.blank_loader, &mut out);
+        out.push('\n');
+    }
+    for layer in &desc.layers {
+        let flags: u32 = u32::from(layer.per_cell_phase)
+            | (u32::from(layer.per_cell_offset) << 1)
+            | (u32::from(layer.descending) << 2)
+            | (u32::from(layer.hidden) << 3)
+            | (u32::from(layer.palettes) << 4);
+        let blend = match layer.blend {
+            BlendDesc::Alpha => 0u32,
+            BlendDesc::Scale(d) => d,
+        };
+        out.push_str("L\t");
+        escape_field(&layer.name, &mut out);
+        let _ = write!(
+            out,
+            "\t{},{}\t{}\t{}\t{}\t{}\t{},{}\t{}\t{}",
+            layer.offset[0],
+            layer.offset[1],
+            layer.ticks_per_frame,
+            layer.viewer_ms_per_frame,
+            flags,
+            layer.pass,
+            layer.cull_offset[0],
+            layer.cull_offset[1],
+            blend,
+            layer.category,
+        );
+        for s in &layer.sets {
+            out.push('\t');
+            escape_field(s, &mut out);
+        }
+        out.push('\n');
+    }
+    encode_addition_sections(
+        &desc.images,
+        &desc.sheets,
+        &desc.font_sheets,
+        &desc.sets,
+        &desc.fonts,
+        &desc.palettes,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_addition_sections(
+    images: &BTreeMap<String, ImageDesc>,
+    sheets: &BTreeMap<String, SheetDesc>,
+    font_sheets: &BTreeMap<String, FontSheetDesc>,
+    sets: &BTreeMap<String, SetDesc>,
+    fonts: &BTreeMap<String, FontDesc>,
+    palettes: &BTreeMap<String, PaletteDesc>,
+    out: &mut String,
+) {
     // Deduplicate identical image option tables (e.g. unit shadow/smoke/body
     // 256-entry transparent arrays) into `O\t<id>\t<encoded>` records referenced
     // as `@<id>`, shrinking unit addition wire payloads by >10x.
     let mut opt_dict: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut img_opt_refs: Vec<Option<usize>> = Vec::with_capacity(addition.images.len());
+    let mut img_opt_refs: Vec<Option<usize>> = Vec::with_capacity(images.len());
     let mut opt_defs: Vec<(usize, String)> = Vec::new();
-    for img in addition.images.values() {
+    for img in images.values() {
         if img.options.is_empty() {
             img_opt_refs.push(None);
         } else {
@@ -374,68 +475,65 @@ pub(crate) fn encode_fast(addition: &Addition) -> String {
     for (id, enc) in &opt_defs {
         let _ = write!(out, "O\t{id}\t{enc}\n");
     }
-    for ((name, img), opt_ref) in addition.images.iter().zip(img_opt_refs) {
+    for ((name, img), opt_ref) in images.iter().zip(img_opt_refs) {
         out.push_str("I\t");
-        escape_field(name, &mut out);
+        escape_field(name, out);
         out.push('\t');
-        escape_field(&img.source, &mut out);
+        escape_field(&img.source, out);
         out.push('\t');
         if let Some(id) = opt_ref {
             let _ = write!(out, "@{id}");
         }
         out.push('\n');
     }
-    for (name, fs) in &addition.font_sheets {
+    for (name, fs) in font_sheets {
         out.push_str("FS\t");
-        escape_field(name, &mut out);
+        escape_field(name, out);
         out.push('\t');
-        escape_field(&fs.image, &mut out);
+        escape_field(&fs.image, out);
         out.push('\t');
         if let Some(g) = &fs.group {
-            escape_field(g, &mut out);
+            escape_field(g, out);
         }
         let _ = write!(out, "\t{}\t{}\t", scaling_code(fs.scaling), sampling_code(fs.sampling));
         for (i, g) in fs.glyphs.iter().enumerate() {
             if i > 0 {
                 out.push(';');
             }
-            push_i64(&mut out, i64::from(g[0]));
+            push_i64(out, i64::from(g[0]));
             out.push(',');
-            push_i64(&mut out, i64::from(g[1]));
+            push_i64(out, i64::from(g[1]));
             out.push(',');
-            push_i64(&mut out, i64::from(g[2]));
+            push_i64(out, i64::from(g[2]));
             out.push(',');
-            push_i64(&mut out, i64::from(g[3]));
+            push_i64(out, i64::from(g[3]));
             out.push(',');
-            push_i64(&mut out, i64::from(g[4]));
+            push_i64(out, i64::from(g[4]));
             out.push(',');
-            push_i64(&mut out, i64::from(g[5]));
+            push_i64(out, i64::from(g[5]));
             out.push(',');
-            push_i64(&mut out, i64::from(g[6]));
+            push_i64(out, i64::from(g[6]));
         }
         out.push('\n');
     }
-    for (name, sh) in &addition.sheets {
-        // If exotic fields (outline, anchor_marks, variants, only, scaled_origin) are present,
-        // emit a compact TOML fallback line handled seamlessly by the decoder.
-        if sh.outline.is_some()
+    for (name, sh) in sheets {
+        let extended = sh.outline.is_some()
             || sh.anchor_marks.is_some()
             || sh.variants.is_some()
             || sh.only.is_some()
             || sh.scaled_origin.is_some()
-        {
-            // Rare in additions; encode full sheet fields via T-record fallback? Actually encode
-            // all remaining fields explicitly so encode_fast is 100% lossless!
+            || sh.palette_image.is_some();
+        if extended {
             out.push_str("SX\t");
         } else {
             out.push_str("SH\t");
         }
-        escape_field(name, &mut out);
+        escape_field(name, out);
         out.push('\t');
-        escape_field(&sh.image, &mut out);
+        escape_field(&sh.image, out);
         out.push('\t');
         if let Some(sp) = &sh.sprite {
-            escape_field(sp, &mut out);
+            escape_field(sp, out);
         }
         let _ = write!(
             out,
@@ -451,7 +549,7 @@ pub(crate) fn encode_fast(addition: &Addition) -> String {
             sh.origin[0], sh.origin[1], sh.spacing[0], sh.spacing[1], sh.anchor[0], sh.anchor[1]
         );
         if let Some(g) = &sh.group {
-            escape_field(g, &mut out);
+            escape_field(g, out);
         }
         let _ = write!(
             out,
@@ -463,9 +561,9 @@ pub(crate) fn encode_fast(addition: &Addition) -> String {
             sampling_code(sh.sampling),
             u8::from(sh.all_frames),
         );
-        encode_rects(&sh.alpha_keep, &mut out);
+        encode_rects(&sh.alpha_keep, out);
         out.push('\t');
-        encode_rects(&sh.alpha_clear, &mut out);
+        encode_rects(&sh.alpha_clear, out);
         out.push('\t');
         if let Some([rw, rh]) = sh.resize {
             let _ = write!(out, "{rw},{rh}");
@@ -474,12 +572,7 @@ pub(crate) fn encode_fast(addition: &Addition) -> String {
         if let Some([sx, sy]) = sh.resize_step {
             let _ = write!(out, "{sx},{sy},{},{}", sh.resize_offset[0], sh.resize_offset[1]);
         }
-        if sh.outline.is_some()
-            || sh.anchor_marks.is_some()
-            || sh.variants.is_some()
-            || sh.only.is_some()
-            || sh.scaled_origin.is_some()
-        {
+        if extended {
             out.push('\t');
             if let Some([sx, sy]) = sh.scaled_origin {
                 let _ = write!(out, "{sx},{sy}");
@@ -514,64 +607,65 @@ pub(crate) fn encode_fast(addition: &Addition) -> String {
                     let _ = write!(out, "{v}");
                 }
             }
+            out.push('\t');
+            if let Some(pi) = &sh.palette_image {
+                escape_field(pi, out);
+            }
         }
         out.push('\n');
     }
-    for (name, set) in &addition.sets {
+    for (name, set) in sets {
         let blend = match set.blend {
             BlendDesc::Alpha => 0u32,
             BlendDesc::Scale(d) => d,
         };
-        // Detect contiguous `prefix/start..=end` frame lists (unit animations)
-        // to compress 33,600 repeated sprite paths down to 1 short range record!
         if let Some((prefix, start, count)) = detect_contiguous_frames(&set.frames) {
             let _ = write!(out, "SR\t");
-            escape_field(name, &mut out);
+            escape_field(name, out);
             let _ = write!(out, "\t{blend}\t");
-            escape_field(prefix, &mut out);
+            escape_field(prefix, out);
             let _ = write!(out, "\t{start}\t{count}\n");
             continue;
         }
         out.push_str("S\t");
-        escape_field(name, &mut out);
+        escape_field(name, out);
         let _ = write!(out, "\t{blend}");
         for f in &set.frames {
             out.push('\t');
-            escape_field(f, &mut out);
+            escape_field(f, out);
         }
         out.push('\n');
     }
-    for (name, font) in &addition.fonts {
+    for (name, font) in fonts {
         out.push_str("F\t");
-        escape_field(name, &mut out);
+        escape_field(name, out);
         out.push('\t');
-        escape_field(&font.source, &mut out);
+        escape_field(&font.source, out);
         let _ = writeln!(out, "\t{}", font.index);
     }
-    for (name, pal) in &addition.palettes {
+    for (name, pal) in palettes {
         out.push_str("P\t");
-        escape_field(name, &mut out);
+        escape_field(name, out);
         out.push('\t');
         if let Some(s) = &pal.source {
-            escape_field(s, &mut out);
+            escape_field(s, out);
         }
         out.push('\t');
         if let Some(b) = &pal.base {
-            escape_field(b, &mut out);
+            escape_field(b, out);
         }
         out.push('\t');
         for (i, (other, from, to, count)) in pal.copy.iter().enumerate() {
             if i > 0 {
                 out.push(';');
             }
-            escape_field(other, &mut out);
+            escape_field(other, out);
             let _ = write!(out, ":{from},{to},{count}");
         }
         out.push('\t');
-        encode_options(&pal.options, &mut out);
+        encode_options(&pal.options, out);
         out.push('\n');
     }
-    out
 }
 
 fn detect_contiguous_frames(frames: &[String]) -> Option<(&str, u32, u32)> {
@@ -608,14 +702,29 @@ pub(crate) fn parse_fast(text: &str) -> Result<Addition, DescError> {
     let body = text
         .strip_prefix(FAST_ADDITION_MAGIC)
         .ok_or_else(|| DescError::Sheet { sheet: "fast".into(), message: "missing header".into() })?;
-    let mut a = Addition {
-        images: BTreeMap::new(),
-        sheets: BTreeMap::new(),
-        font_sheets: BTreeMap::new(),
-        sets: BTreeMap::new(),
-        fonts: BTreeMap::new(),
-        palettes: BTreeMap::new(),
-    };
+    let mut a = Addition::default();
+    let mut opt_dict: Vec<toml::Table> = Vec::new();
+    for (line_no, line) in body.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        parse_addition_record(line_no, &parts, &mut opt_dict, &mut a)?;
+    }
+    Ok(a)
+}
+
+/// Parses a `#!rd-fast-v2\n` encoded [`Description`].
+pub(crate) fn parse_fast_description(text: &str) -> Result<Description, DescError> {
+    let body = text
+        .strip_prefix(FAST_DESCRIPTION_MAGIC)
+        .ok_or_else(|| DescError::Sheet { sheet: "fast".into(), message: "missing v2 header".into() })?;
+    let mut grid: Option<GridDesc> = None;
+    let mut largest: u32 = 0;
+    let mut loader = toml::Table::new();
+    let mut blank_loader = toml::Table::new();
+    let mut layers: Vec<LayerDesc> = Vec::new();
+    let mut a = Addition::default();
     let mut opt_dict: Vec<toml::Table> = Vec::new();
     let err = |line_no: usize, msg: String| DescError::Sheet {
         sheet: format!("fast:{line_no}"),
@@ -627,6 +736,101 @@ pub(crate) fn parse_fast(text: &str) -> Result<Addition, DescError> {
         }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts[0] {
+            "G" => {
+                if parts.len() != 5 {
+                    return Err(err(line_no, "bad G record".into()));
+                }
+                let layout = match parts[1] {
+                    "0" => LayoutDesc::Orthogonal,
+                    "1" => LayoutDesc::Staggered,
+                    other => return Err(err(line_no, format!("bad layout {other:?}"))),
+                };
+                let step = parse_u32_pair(parts[2]).map_err(|m| err(line_no, m))?;
+                let color_bits = if parts[3].is_empty() {
+                    None
+                } else {
+                    Some(parts[3].parse().map_err(|_| err(line_no, "bad color_bits".into()))?)
+                };
+                largest = parts[4].parse().map_err(|_| err(line_no, "bad largest".into()))?;
+                grid = Some(GridDesc { layout, step, color_bits });
+            }
+            "LD" => {
+                if parts.len() != 2 {
+                    return Err(err(line_no, "bad LD record".into()));
+                }
+                loader = decode_options(parts[1]).map_err(|m| err(line_no, m))?;
+            }
+            "BL" => {
+                if parts.len() != 2 {
+                    return Err(err(line_no, "bad BL record".into()));
+                }
+                blank_loader = decode_options(parts[1]).map_err(|m| err(line_no, m))?;
+            }
+            "L" => {
+                if parts.len() < 10 {
+                    return Err(err(line_no, "bad L record".into()));
+                }
+                let name = unescape_field(parts[1]).map_err(|m| err(line_no, m))?;
+                let offset = parse_i32_pair(parts[2]).map_err(|m| err(line_no, m))?;
+                let ticks_per_frame: u32 = parts[3].parse().map_err(|_| err(line_no, "bad ticks_per_frame".into()))?;
+                let viewer_ms_per_frame: u32 = parts[4].parse().map_err(|_| err(line_no, "bad viewer_ms_per_frame".into()))?;
+                let flags: u32 = parts[5].parse().map_err(|_| err(line_no, "bad layer flags".into()))?;
+                let pass: u32 = parts[6].parse().map_err(|_| err(line_no, "bad pass".into()))?;
+                let cull_offset = parse_i32_pair(parts[7]).map_err(|m| err(line_no, m))?;
+                let blend_raw: u32 = parts[8].parse().map_err(|_| err(line_no, "bad layer blend".into()))?;
+                let blend = if blend_raw == 0 { BlendDesc::Alpha } else { BlendDesc::Scale(blend_raw) };
+                let category: u32 = parts[9].parse().map_err(|_| err(line_no, "bad category".into()))?;
+                let mut sets = Vec::with_capacity(parts.len() - 10);
+                for &s in &parts[10..] {
+                    sets.push(unescape_field(s).map_err(|m| err(line_no, m))?);
+                }
+                layers.push(LayerDesc {
+                    name,
+                    sets,
+                    offset,
+                    ticks_per_frame,
+                    viewer_ms_per_frame,
+                    per_cell_phase: flags & 1 != 0,
+                    per_cell_offset: flags & 2 != 0,
+                    descending: flags & 4 != 0,
+                    hidden: flags & 8 != 0,
+                    pass,
+                    cull_offset,
+                    blend,
+                    palettes: flags & 16 != 0,
+                    category,
+                });
+            }
+            _ => parse_addition_record(line_no, &parts, &mut opt_dict, &mut a)?,
+        }
+    }
+    let grid = grid.ok_or_else(|| DescError::Sheet { sheet: "fast".into(), message: "missing G record".into() })?;
+    Ok(Description {
+        grid,
+        loader,
+        blank_loader,
+        images: a.images,
+        sheets: a.sheets,
+        font_sheets: a.font_sheets,
+        sets: a.sets,
+        layers,
+        fonts: a.fonts,
+        largest,
+        palettes: a.palettes,
+    })
+}
+
+fn parse_addition_record(
+    line_no: usize,
+    parts: &[&str],
+    opt_dict: &mut Vec<toml::Table>,
+    a: &mut Addition,
+) -> Result<(), DescError> {
+    let err = |line_no: usize, msg: String| DescError::Sheet {
+        sheet: format!("fast:{line_no}"),
+        message: msg,
+    };
+    match parts[0] {
             "O" => {
                 if parts.len() != 3 {
                     return Err(err(line_no, "bad O record".into()));
@@ -685,8 +889,8 @@ pub(crate) fn parse_fast(text: &str) -> Result<Addition, DescError> {
             }
             "SH" | "SX" => {
                 let extended = parts[0] == "SX";
-                let expected = if extended { 26 } else { 21 };
-                if parts.len() != expected {
+                let ok_len = if extended { parts.len() == 26 || parts.len() == 27 } else { parts.len() == 21 };
+                if !ok_len {
                     return Err(err(line_no, format!("bad {} record ({} cols)", parts[0], parts.len())));
                 }
                 let name = unescape_field(parts[1]).map_err(|m| err(line_no, m))?;
@@ -736,7 +940,7 @@ pub(crate) fn parse_fast(text: &str) -> Result<Addition, DescError> {
                     };
                     (Some([next()?, next()?]), [next()?, next()?])
                 };
-                let (scaled_origin, anchor_marks, outline, only, variants) = if extended {
+                let (scaled_origin, anchor_marks, outline, only, variants, palette_image) = if extended {
                     let scaled_origin = if parts[21].is_empty() {
                         None
                     } else {
@@ -786,15 +990,20 @@ pub(crate) fn parse_fast(text: &str) -> Result<Addition, DescError> {
                                 .collect::<Result<Vec<_>, _>>()?,
                         )
                     };
-                    (scaled_origin, anchor_marks, outline, only, variants)
+                    let palette_image = match parts.get(26).copied() {
+                        Some(s) if !s.is_empty() => Some(unescape_field(s).map_err(|m| err(line_no, m))?),
+                        _ => None,
+                    };
+                    (scaled_origin, anchor_marks, outline, only, variants, palette_image)
                 } else {
-                    (None, None, None, None, None)
+                    (None, None, None, None, None, None)
                 };
                 a.sheets.insert(
                     name,
                     SheetDesc {
                         image,
                         sprite,
+                        palette_image,
                         frame,
                         cell,
                         grid,
@@ -895,6 +1104,5 @@ pub(crate) fn parse_fast(text: &str) -> Result<Addition, DescError> {
             }
             other => return Err(err(line_no, format!("unknown record tag {other:?}"))),
         }
-    }
-    Ok(a)
+    Ok(())
 }

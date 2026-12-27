@@ -1045,6 +1045,9 @@ pub struct Layout {
     pub driver_screen: Option<(u32, u32)>,
     /// Canvas pixels per menu pixel for a driver-arranged preview screen.
     pub menu_scale: (u32, u32),
+    /// Measured bounding box of `MENU_VIEW` sprites (driver pixels), used to
+    /// distinguish stray wide HUD strips from real menus over the world.
+    pub menu_content: Option<[i32; 4]>,
     /// Canvas pixels per driver pixel of the game's frame (its HUD:
     /// `scaling::Plan::frame`).
     pub hud_scale: (u32, u32),
@@ -1214,6 +1217,7 @@ impl Default for Layout {
             menu_pan: crate::scaling::MenuPan::default(),
             driver_screen: None,
             menu_scale: (1, 1),
+            menu_content: None,
             hud_scale: (1, 1),
             pan: pan::Pan::default(),
             edge_clock: None,
@@ -1231,6 +1235,29 @@ impl Default for Layout {
             prepared_from: None,
         }
     }
+}
+
+fn menu_overlay_approx_bounds(v: &scene::ViewState) -> Option<[i32; 4]> {
+    let mut x0 = i32::MAX;
+    let mut y0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut y1 = i32::MIN;
+    for s in &v.overlay {
+        let sx0 = s.x;
+        let sy0 = s.y;
+        let (sx1, sy1) = if let Some(solid) = s.solid {
+            (sx0.saturating_add(solid.width as i32), sy0.saturating_add(solid.height as i32))
+        } else if let Some(clip) = s.clip {
+            (clip[2].max(sx0.saturating_add(1)), clip[3].max(sy0.saturating_add(1)))
+        } else {
+            (sx0.saturating_add(1), sy0.saturating_add(1))
+        };
+        x0 = x0.min(sx0);
+        y0 = y0.min(sy0);
+        x1 = x1.max(sx1);
+        y1 = y1.max(sy1);
+    }
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
 const VK_SHIFT: u32 = 0x10;
@@ -2699,7 +2726,25 @@ impl Layout {
         self.world_orders_frame(scene.interface.targeting);
         // A popup over a menu (a screen part or the menus): placed over that
         // menu (`scaling::MODAL_TOP`), never at a click nor in a pane.
-        let over_menu = parts.screen.is_some() || screen_part.is_some() || scene.views.iter().any(|v| v.view.interface_only && v.view.menu && !v.overlay.is_empty());
+        // Over an active world with no named screen or screen_view, ignore
+        // stray wide/bottom HUD strips that leaked into `MENU_VIEW`.
+        let driver_screen = self.driver_screen();
+        let has_real_menu_view = scene.views.iter().any(|v| {
+            if !(v.view.interface_only && v.view.menu && !v.overlay.is_empty()) {
+                return false;
+            }
+            if let Some(bounds) = self.menu_content {
+                if crate::scaling::is_stray_world_menu_strip(bounds, driver_screen) {
+                    return false;
+                }
+            } else if let Some(bounds) = menu_overlay_approx_bounds(v) {
+                if crate::scaling::is_stray_world_menu_strip(bounds, driver_screen) {
+                    return false;
+                }
+            }
+            true
+        });
+        let over_menu = parts.screen.is_some() || screen_part.is_some() || has_real_menu_view;
         let previous_popup = self.popup_view;
         if let (Some(id), Some((anchor, press))) = (previous_popup, self.anchored) {
             if Some(id) != placed_popup && parts.modal_stack.contains(id) {

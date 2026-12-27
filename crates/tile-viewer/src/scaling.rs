@@ -290,9 +290,22 @@ pub fn plan(window: (u32, u32), screen: (u32, u32), settings: &Resolution) -> Pl
     Plan { present, screen, menu, fit_menus: settings.scale_menus, frame: times(ratio(settings.frame_scale), base), world: times(ratio(settings.world_scale), base), menu_bounds: None }
 }
 
+/// Whether a `MENU_VIEW` bounding box over an active world camera with no named
+/// screen (`screen == None && screen_view == None`) is a stray full-width or
+/// bottom-edge HUD strip rather than a real menu or dialog.
+pub(crate) fn is_stray_world_menu_strip(b: [i32; 4], screen: (u32, u32)) -> bool {
+    if b[2] <= 0 || b[3] <= 0 {
+        return false;
+    }
+    b[2] > 1024
+        || (b[2] >= 3 * b[3].max(1)
+            && screen.1 > 0
+            && b[1].saturating_add(b[3]) >= screen.1 as i32 - 32)
+}
+
 /// Actual menu bounds in driver pixels. A dedicated screen camera or
 /// Beside rectangle is authoritative; otherwise use the menu sprite union.
-fn menu_bounds(scene: &Scene, screen: (u32, u32), rect_of: impl Fn(&FreeSprite) -> Option<[i32; 4]>) -> Option<[i32; 4]> {
+pub(crate) fn menu_bounds(scene: &Scene, screen: (u32, u32), rect_of: impl Fn(&FreeSprite) -> Option<[i32; 4]>) -> Option<[i32; 4]> {
     if let Some(beside) = scene.interface.beside { return Some(beside.screen); }
     if let Some(view) = scene.interface.screen_view.and_then(|id| scene.view(id)).map(|v| v.view)
         .filter(|v| v.viewport.0 > 0 && v.viewport.1 > 0) {
@@ -300,7 +313,16 @@ fn menu_bounds(scene: &Scene, screen: (u32, u32), rect_of: impl Fn(&FreeSprite) 
     }
     let rects: Vec<_> = scene.views.iter().filter(|v| v.view.interface_only && v.view.menu)
         .flat_map(|v| v.overlay.iter().filter_map(&rect_of)).collect();
-    content_bounds(&rects, screen)
+    let bounds = content_bounds(&rects, screen);
+    let over_world = scene.views.iter().any(|v| !v.view.interface_only);
+    if over_world
+        && scene.interface.screen.is_none()
+        && scene.interface.screen_view.is_none()
+        && bounds.is_some_and(|b| is_stray_world_menu_strip(b, screen))
+    {
+        return None;
+    }
+    bounds
 }
 
 /// The bounds of a menu's content. Between games the whole game window is
@@ -337,7 +359,7 @@ fn content_bounds(rects: &[[i32; 4]], screen: (u32, u32)) -> Option<[i32; 4]> {
 /// Pans an oversized menu at its requested scale rather than shrinking its
 /// pixels to fit. A middle-button drag never reaches the driver. The same
 /// offset is used for rendering, hover and click mapping.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuPan {
     key: Option<(Option<String>, Option<u32>)>,
     offset: (i32, i32),
@@ -746,7 +768,16 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
     // (The popup placed: the dialog on top, with what is attached to it,
     // its combo box's open list: `scene::Interface::placed_popup`.)
     let placed_popup = parts.placed_popup();
-    let modal = placed_popup.filter(|_| popup_at.is_none() && !on_screen && (parts.screen.is_some() || parts.screen_view.is_some() || menu_box.is_some()));
+    // Over an active world camera with no named screen or screen_view, do not
+    // let a stray wide/bottom HUD strip in MENU_VIEW turn a map popup into a
+    // shrunk 1x modal.
+    let over_world = frame.cameras.iter().any(|c| c.cells);
+    let stray_world_menu = over_world
+        && parts.screen.is_none()
+        && parts.screen_view.is_none()
+        && menu_box.is_some_and(|b| is_stray_world_menu_strip(b, plan.screen));
+    let modal_menu_box = menu_box.filter(|_| !stray_world_menu);
+    let modal = placed_popup.filter(|_| popup_at.is_none() && !on_screen && (parts.screen.is_some() || parts.screen_view.is_some() || modal_menu_box.is_some()));
     let camera_of = |id: u32| scene.views.iter().position(|v| v.id == id)
         .and_then(|i| frame.view_cameras.get(i).copied().flatten())
         .map(|c| frame.cameras[c as usize])
@@ -767,13 +798,13 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
         // A screen of its own over a menu, as large as that menu (a game's
         // 1024 by 768 screens over its title, wherever it draws them): in
         // the menu's place, as the menu is shown, not as a dialog.
-        let piece = if let Some(b) = menu_box.filter(|b| (b[2], b[3]) == (w, h)) {
+        let piece = if let Some(b) = modal_menu_box.filter(|b| (b[2], b[3]) == (w, h)) {
             Affine { from: o, to: menu.apply((b[0], b[1])), zoom: menu.zoom }
         } else {
             let zoom = fit_at_most(modal_zoom, Some([o.0, o.1, w, h]), region_size(Some(modal_region)));
             Affine { from: o, to: modal_place((scaled(w as i64, zoom) as i32, scaled(h as i64, zoom) as i32), modal_region), zoom }
         };
-        log_modal_place([o.0, o.1, w, h], menu_box, &menu_rects, piece);
+        log_modal_place([o.0, o.1, w, h], modal_menu_box, &menu_rects, piece);
         piece
     };
     let anchored = |id| frame.popup_places.iter().find(|(view, _)| *view == id).map(|(_, place)| *place)
@@ -971,9 +1002,10 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
         // only on its sprites: a click between them (its plain body, around
         // a button) must not reach the world below and capture the mouse.
         // (Its view's rectangle, else its sprites' bounds.)
+        let mut body: Option<[i32; 4]> = None;
         if parts.is_popup_view(v.id) || parts.screen_view == Some(v.id) {
             let full = (size.0 as i32, size.1 as i32) == (plan.screen.0 as i32, plan.screen.1 as i32);
-            let body = if size.0 > 0 && size.1 > 0 && !full {
+            body = if size.0 > 0 && size.1 > 0 && !full {
                 Some([o.0, o.1, size.0 as i32, size.1 as i32])
             } else {
                 let rects: Vec<[i32; 4]> = v.overlay.iter().filter_map(&rect_of).collect();
@@ -984,7 +1016,25 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
                 modal_shown = body.map(|r| (piece, [r[0] - d.0, r[1] - d.1, r[2], r[3]]));
             }
         }
-        shown.extend(v.overlay.iter().filter_map(&rect_of).map(|r| (piece, [r[0] + d.0, r[1] + d.1, r[2], r[3]], d, clips[c])));
+        // Per-sprite hit rects inside an already-pushed screen_view/popup body
+        // share the exact same transform and clip; omit them so glyph-heavy
+        // screens keep O(1) ShownPieces while overflowing sprites stay covered.
+        let in_body = |r: [i32; 4]| {
+            body.is_some_and(|b| {
+                r[0] >= b[0]
+                    && r[1] >= b[1]
+                    && r[0].saturating_add(r[2]) <= b[0].saturating_add(b[2])
+                    && r[1].saturating_add(r[3]) <= b[1].saturating_add(b[3])
+            })
+        };
+        shown.extend(
+            v.overlay
+                .iter()
+                .filter_map(&rect_of)
+                .map(|r| [r[0] + d.0, r[1] + d.1, r[2], r[3]])
+                .filter(|&r| !in_body(r))
+                .map(|r| (piece, r, d, clips[c])),
+        );
     }
     // A list's entries (`scene::ListView`): mapped as the screen they are
     // in, cut to their rectangle there (within that screen's clip); the
@@ -1176,7 +1226,11 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
 
 /// Logs where the driver's interface goes on the canvas (each piece: its
 /// driver rectangle, where it shows, whether modal), when that changes.
+/// Guarded strictly on `Trace` so normal runs allocate, hash, and log nothing.
 fn log_pieces(scene: &Scene, menu_box: Option<[i32; 4]>, shown: &[ShownPiece]) {
+    if !log::log_enabled!(log::Level::Trace) {
+        return;
+    }
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -1185,7 +1239,7 @@ fn log_pieces(scene: &Scene, menu_box: Option<[i32; 4]>, shown: &[ShownPiece]) {
     (&pieces, menu_box, &scene.interface.screen, scene.interface.popup).hash(&mut hasher);
     let key = hasher.finish();
     if LAST.swap(key, Ordering::Relaxed) != key {
-        log::info!("viewer: interface pieces (screen {:?}, popup {:?}, menu content {menu_box:?}): {pieces:?}", scene.interface.screen, scene.interface.popup);
+        log::trace!("viewer: interface pieces (screen {:?}, popup {:?}, menu content {menu_box:?}): {pieces:?}", scene.interface.screen, scene.interface.popup);
     }
 }
 
@@ -1426,13 +1480,20 @@ fn panels(screen: (u32, u32), sprites: &[FreeSprite], rect_of: &impl Fn(&FreeSpr
     let near = |a: &[i32; 4], b: &[i32; 4]| {
         a[0] - PANEL_GAP < b[0] + b[2] && b[0] - PANEL_GAP < a[0] + a[2] && a[1] - PANEL_GAP < b[1] + b[3] && b[1] - PANEL_GAP < a[1] + a[3]
     };
-    for i in 0..rects.len() {
-        for j in 0..i {
-            if !apart[i] && !apart[j] && near(&rects[i], &rects[j]) {
+    // Sweep line along ascending x gives bit-exact connected components in O(N log N).
+    let mut order: Vec<usize> = (0..rects.len()).filter(|&i| !apart[i]).collect();
+    order.sort_unstable_by_key(|&i| (rects[i][0], i));
+    let mut active: Vec<usize> = Vec::new();
+    for i in order {
+        let left_limit = rects[i][0].saturating_sub(PANEL_GAP);
+        active.retain(|&j| rects[j][0].saturating_add(rects[j][2]) > left_limit);
+        for &j in &active {
+            if near(&rects[i], &rects[j]) {
                 let (a, b) = (root(&mut parent, i), root(&mut parent, j));
                 parent[a] = b;
             }
         }
+        active.push(i);
     }
     let mut panel_rects: std::collections::BTreeMap<usize, Vec<[i32; 4]>> = Default::default();
     for (i, r) in rects.iter().enumerate().filter(|&(i, _)| !apart[i]) {
@@ -4041,5 +4102,158 @@ mod tests {
         assert_eq!(ratio(1.333), (4, 3));
         assert_eq!(ratio(100.0), (8, 1));
         assert_eq!(ratio(f32::NAN), (1, 1));
+    }
+
+    #[test]
+    fn large_screen_view_emits_o1_shown_pieces_with_identical_hit_routing() {
+        use scene::{SolidRect, View, ViewState};
+        let body = [448, 156, 1024, 768];
+        let mut overlay = Vec::with_capacity(4001);
+        for k in 0..4000i32 {
+            let x = body[0] + (k % 100) * 10;
+            let y = body[1] + (k / 100) * 18;
+            overlay.push(FreeSprite {
+                x,
+                y,
+                screen: true,
+                after_pass: u32::MAX,
+                solid: Some(SolidRect { width: 8, height: 14, rgba: [255; 4] }),
+                ..Default::default()
+            });
+        }
+        // One sprite extending outside `body` must still be retained.
+        let overflow = [body[0] - 8, body[1] - 4, 24, 20];
+        overlay.push(FreeSprite {
+            x: overflow[0],
+            y: overflow[1],
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(SolidRect { width: overflow[2] as u32, height: overflow[3] as u32, rgba: [255; 4] }),
+            ..Default::default()
+        });
+        let scene = Scene {
+            views: vec![ViewState {
+                id: 7,
+                view: View {
+                    interface_only: true,
+                    origin: (body[0], body[1]),
+                    viewport: (body[2] as u32, body[3] as u32),
+                    ..Default::default()
+                },
+                overlay,
+            }],
+            interface: scene::Interface {
+                screen: Some("Preferences".into()),
+                screen_view: Some(7),
+                menu_fit: true,
+                ..Default::default()
+            },
+            screen_size: (1920, 1080),
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+        let settings = Resolution { pixel_scale: 1, scale_menus: true, menu_scale_percent: 100.0, ..Default::default() };
+        let p = plan((1920, 1080), scene.screen_size, &settings).for_scene(&scene, rect_of);
+        let mut l = layout::Layout::default();
+        l.driver_screen = Some(p.screen);
+        l.menu_scale = p.menu.zoom;
+        let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+        let arranged = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+        let shown = arranged.shown.clone().expect("shown pieces");
+        // O(1) ShownPieces: body + the single overflowing sprite (NOT 4,001!).
+        assert_eq!(shown.len(), 2, "4000 interior sprites must collapse into body: got {}", shown.len());
+        assert_eq!(shown[0].driver, body);
+        assert_eq!(shown[1].driver, overflow);
+        // Verify hit routing across interior glyph positions matches body transform exactly.
+        l.set_interface_shown(arranged.shown);
+        for &(gx, gy) in &[(body[0] + 5, body[1] + 5), (body[0] + 512, body[1] + 384), (body[0] + 990, body[1] + 720)] {
+            let drawn = shown[0].piece.drawn([gx, gy, 1, 1]);
+            let canvas_pt = (drawn[0], drawn[1]);
+            let routed = l.route_window(canvas_pt).expect("interior point must hit");
+            assert_eq!(routed, (gx, gy));
+            assert_eq!(routed, shown[0].pointer_to_driver(canvas_pt));
+        }
+        // Overflow sprite outside body also routes accurately.
+        let ov_drawn = shown[1].piece.drawn([overflow[0] + 2, overflow[1] + 2, 1, 1]);
+        assert_eq!(l.route_window((ov_drawn[0], ov_drawn[1])), Some((overflow[0] + 2, overflow[1] + 2)));
+        // `log_pieces` stays silent at INFO level (only Trace is allowed).
+        assert!(!log::log_enabled!(log::Level::Trace));
+    }
+
+    #[test]
+    fn popup_over_map_is_not_shrunk_by_wide_menu_strip() {
+        use scene::{SolidRect, View, ViewState, WorldShape};
+        let screen = (3274, 2048);
+        let popup_rect = [628, 0, 376, 263];
+        let hud_strip = [12, 1929, 3260, 111];
+        let scene = Scene {
+            views: vec![
+                ViewState {
+                    id: 0,
+                    view: View { camera_x: 100, camera_y: 100, zoom: (1, 1), ..Default::default() },
+                    overlay: vec![],
+                },
+                ViewState {
+                    id: 253,
+                    view: View { interface_only: true, menu: true, ..Default::default() },
+                    overlay: vec![FreeSprite {
+                        x: hud_strip[0],
+                        y: hud_strip[1],
+                        screen: true,
+                        after_pass: u32::MAX,
+                        solid: Some(SolidRect { width: hud_strip[2] as u32, height: hud_strip[3] as u32, rgba: [255; 4] }),
+                        ..Default::default()
+                    }],
+                },
+                ViewState {
+                    id: 10_178_716,
+                    view: View {
+                        interface_only: true,
+                        origin: (popup_rect[0], popup_rect[1]),
+                        viewport: (popup_rect[2] as u32, popup_rect[3] as u32),
+                        ..Default::default()
+                    },
+                    overlay: vec![FreeSprite {
+                        x: popup_rect[0],
+                        y: popup_rect[1],
+                        screen: true,
+                        after_pass: u32::MAX,
+                        solid: Some(SolidRect { width: popup_rect[2] as u32, height: popup_rect[3] as u32, rgba: [255; 4] }),
+                        ..Default::default()
+                    }],
+                },
+            ],
+            shape: WorldShape { cols: 60, rows: 60, wrap_x: true, wrap_y: false },
+            interface: scene::Interface {
+                screen: None,
+                screen_view: None,
+                popup: Some(10_178_716),
+                ..Default::default()
+            },
+            screen_size: screen,
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+        let settings = Resolution { pixel_scale: 1, scale_menus: true, menu_scale_percent: 94.0, ..Default::default() };
+        let base_plan = plan(screen, screen, &settings);
+        let p = base_plan.for_scene(&scene, rect_of);
+        // Plan::for_scene must NOT shrink plan.menu.zoom to 1637/1630 for the stray bottom HUD strip.
+        assert_eq!(p.menu_bounds, None);
+        assert_eq!(p.menu.zoom, base_plan.menu.zoom);
+        assert!(p.menu.zoom.0 as f64 / p.menu.zoom.1 as f64 > 2.0, "expected ~2.5x menu zoom, got {:?}", p.menu.zoom);
+
+        let mut l = layout::Layout::default();
+        l.driver_screen = Some(p.screen);
+        l.menu_scale = p.menu.zoom;
+        let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+        let arranged = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+        let popup_cam_idx = f.view_cameras[2].expect("popup camera") as usize;
+        let popup_cam = f.cameras[popup_cam_idx];
+        // The popup keeps plan.menu.zoom (~2.5x) rather than being shrunk to ~1.0x!
+        assert_eq!(popup_cam.zoom, p.menu.zoom);
+        let shown = arranged.shown.clone().expect("shown pieces");
+        let popup_piece = shown.iter().find(|s| s.driver == popup_rect).expect("popup piece");
+        assert!(!popup_piece.is_modal(), "stray HUD strip must not classify map popup as a shrunk menu modal");
+        assert!(popup_piece.rect[2] > 900 && popup_piece.rect[3] > 600, "popup must render at ~2.5x, got {:?}", popup_piece.rect);
     }
 }
