@@ -131,8 +131,12 @@ pub enum Anchor {
     Beside([i32; 4], (u32, u32)),
     /// At the top-left of this window rectangle: the view showing the world.
     Inside([i32; 4], (u32, u32)),
-    /// At the window's top-left.
-    Window,
+    /// At the window's top-left, at this UI frame scale.
+    Window((u32, u32)),
+}
+
+fn scaled_px(v: i32, (n, d): (u32, u32)) -> i32 {
+    (i64::from(v) * i64::from(n.max(1)) / i64::from(d.max(1))) as i32
 }
 
 /// Window rectangle (x, y, w, h) camera `i` of `cameras` draws into: a
@@ -162,8 +166,8 @@ pub fn camera_rect(cameras: &[Camera], i: usize) -> Option<([i32; 4], (u32, u32)
 /// Where the panel goes in the frame the layout arranged (`cameras`, and
 /// the camera of each of `scene`'s views): beside the hint for a captured
 /// mouse if that shows, else beside the top-left buttons, else in the
-/// first view showing the world, else at the window's corner.
-pub fn anchor(compiled: &Compiled, scene: &scene::Scene, cameras: &[Camera], view_cameras: &[Option<u32>]) -> Anchor {
+/// first view showing the world, else at the window's corner at `window_scale`.
+pub fn anchor(compiled: &Compiled, scene: &scene::Scene, cameras: &[Camera], view_cameras: &[Option<u32>], window_scale: (u32, u32)) -> Anchor {
     let shown = |id: Option<u32>| {
         let i = scene.views.iter().position(|v| Some(v.id) == id)?;
         let view = &scene.views[i];
@@ -194,7 +198,7 @@ pub fn anchor(compiled: &Compiled, scene: &scene::Scene, cameras: &[Camera], vie
     }
     match cameras.iter().position(|c| c.cells && !c.stacked).and_then(|i| camera_rect(cameras, i)) {
         Some((r, n)) => Anchor::Inside(r, n),
-        None => Anchor::Window,
+        None => Anchor::Window((window_scale.0.max(1), window_scale.1.max(1))),
     }
 }
 
@@ -203,8 +207,8 @@ pub fn anchor(compiled: &Compiled, scene: &scene::Scene, cameras: &[Camera], vie
 pub fn place(anchor: Anchor, size: (i32, i32), window: (u32, u32)) -> (i32, i32) {
     let (x, y) = match anchor {
         Anchor::Beside([x, y, w, h], _) => (x + w + GAP, y + ((h - size.1) / 2).max(0)),
-        Anchor::Inside([x, y, _, _], n) => (x + MARGIN * n.0 as i32 / n.1.max(1) as i32, y + MARGIN * n.0 as i32 / n.1.max(1) as i32),
-        Anchor::Window => (MARGIN, MARGIN),
+        Anchor::Inside([x, y, _, _], n) => (x + scaled_px(MARGIN, n), y + scaled_px(MARGIN, n)),
+        Anchor::Window(n) => (scaled_px(MARGIN, n), scaled_px(MARGIN, n)),
     };
     let (ww, wh) = (window.0 as i32, window.1 as i32);
     if let Anchor::Beside([bx, by, bw, bh], _) = anchor {
@@ -220,8 +224,7 @@ pub fn place(anchor: Anchor, size: (i32, i32), window: (u32, u32)) -> (i32, i32)
 /// The scale the panel is drawn at.
 pub fn scale(anchor: Anchor) -> (u32, u32) {
     match anchor {
-        Anchor::Beside(_, n) | Anchor::Inside(_, n) => n,
-        Anchor::Window => (1, 1),
+        Anchor::Beside(_, n) | Anchor::Inside(_, n) | Anchor::Window(n) => n,
     }
 }
 
@@ -233,7 +236,7 @@ pub(crate) fn face_for<'a>(compiled: &'a Compiled, text: &str) -> Option<(u32, &
         .find(|(_, (_, f))| usable(f)).map(|(i, (_, face))| (i as u32, &**face)))
 }
 
-fn regions(anchor: Anchor, window: (u32, u32), gap: i32) -> Vec<[i32; 4]> {
+fn regions(anchor: Anchor, window: (u32, u32), gap: i32, margin: i32) -> Vec<[i32; 4]> {
     let (ww, wh) = (window.0.min(i32::MAX as u32) as i32, window.1.min(i32::MAX as u32) as i32);
     let clip = |[x,y,w,h]: [i32;4]| {
         let (l,t,r,b)=(x.max(0),y.max(0),(x+w).min(ww),(y+h).min(wh));
@@ -241,40 +244,52 @@ fn regions(anchor: Anchor, window: (u32, u32), gap: i32) -> Vec<[i32; 4]> {
     };
     match anchor {
         Anchor::Beside([x,y,w,h], _) => vec![clip([x+w+gap,y,ww-(x+w+gap),wh-y]),clip([0,y+h+gap,ww,wh-(y+h+gap)])],
-        Anchor::Inside([x,y,w,h], _) => vec![clip([x+MARGIN,y+MARGIN,w-2*MARGIN,h-2*MARGIN])],
-        Anchor::Window => vec![clip([MARGIN,MARGIN,ww-2*MARGIN,wh-2*MARGIN])],
+        Anchor::Inside([x,y,w,h], _) => vec![clip([x+margin,y+margin,w-2*margin,h-2*margin])],
+        Anchor::Window(_) => vec![clip([margin,margin,ww-2*margin,wh-2*margin])],
     }
 }
 
 /// The panel is a small native GPU command group with physical coordinates.
-/// Its own 1:1 camera avoids mixing scaled camera and physical clip origins.
+/// Its 1:1 camera draws the frame and outline text directly at physical
+/// resolution; when scaled above 1× and a camera slot is available within
+/// [`tile_render::MAX_VIEWS`], a second scaled camera draws the turning
+/// hourglass at the badge's UI scale.
 /// Right of the controls is preferred; a narrow window gets a row below.
 /// If no readable group fits, it remains absent rather than covering controls.
-pub fn compose(compiled: &Compiled, state: Responsiveness, anchor: Anchor, window: (u32, u32), _seconds: f64, camera: u32) -> Option<(Camera, Vec<PlacedSprite>)> {
+pub fn compose(compiled: &Compiled, state: Responsiveness, anchor: Anchor, window: (u32, u32), _seconds: f64, camera: u32) -> Option<(Vec<Camera>, Vec<PlacedSprite>)> {
+    if camera as usize >= tile_render::MAX_VIEWS { return None; }
     let (text, color) = (state.text()?, state.color()?);
     let (font, face) = face_for(compiled, text)?;
     let (zn, zd) = scale(anchor);
-    let requested = (f64::from(zn) / f64::from(zd.max(1))).max(1.0);
+    let requested_zoom = if zn > zd.max(1) { crate::scaling::times((zn, zd.max(1)), (1, 1)) } else { (1, 1) };
+    let requested = f64::from(requested_zoom.0) / f64::from(requested_zoom.1);
     // Keep current UI scale whenever the group fits. Only exceptionally
     // small windows reduce the group to its readable 14px minimum.
-    let scales = [requested, 1.0];
+    let scales = if requested_zoom == (1, 1) {
+        vec![((1, 1), 1.0)]
+    } else {
+        vec![(requested_zoom, requested), ((1, 1), 1.0)]
+    };
     // The turning hourglass, if its frames are uploaded: (set, frame size,
     // anchor). Decoration only: without room for it the text stays alone.
-    let icon = compiled.set(ICON_SPRITE).filter(|_| compiled.set_available(ICON_SPRITE)).and_then(|(set, _)| {
+    let icon_art = compiled.set(ICON_SPRITE).filter(|_| compiled.set_available(ICON_SPRITE)).and_then(|(set, _)| {
         let art = compiled.atlas.sprites.get(compiled.sets.frame(set, 0)?.0 as usize).filter(|a| a.page != u32::MAX)?;
         Some((set, (art.width as i32, art.height as i32), (art.anchor_x, art.anchor_y)))
     });
-    let slot = scene::loading_cursor::ENVELOPE as i32;
-    for factor in scales {
-    for icon in [icon, None].into_iter().take(if icon.is_some() { 2 } else { 1 }) {
+    let base_slot = scene::loading_cursor::ENVELOPE as i32;
+    for (icon_zoom, factor) in scales {
+    let icon_for_scale = icon_art.filter(|_| icon_zoom == (1, 1) || (camera as usize + 1) < tile_render::MAX_VIEWS);
+    let slot = ((u64::from(scene::loading_cursor::ENVELOPE) * u64::from(icon_zoom.0)).div_ceil(u64::from(icon_zoom.1))).min(i32::MAX as u64) as i32;
+    for icon in [icon_for_scale, None].into_iter().take(if icon_for_scale.is_some() { 2 } else { 1 }) {
         let px = (f64::from(FONT_PX) * factor).round().clamp(14.0, 1024.0) as u32;
         let pad = (f64::from(PAD) * factor).round().max(2.0) as i32;
         let gap = (f64::from(GAP) * factor).round().max(1.0) as i32;
+        let margin = (f64::from(MARGIN) * factor).round().max(1.0) as i32;
         let em = i64::from(face.units_per_em().max(1));
         let letters: Vec<_> = text.chars().map(|ch| (ch,face.glyph(ch).unwrap(),
             ((i64::from(face.advance(ch).unwrap()) * i64::from(px) + em/2)/em) as i32 + 1)).collect();
         let min_word_width = letters.split(|(ch,_,_)| *ch == ' ').map(|word| word.iter().map(|(_,_,advance)| *advance).sum::<i32>()).max().unwrap_or(1);
-        for region in regions(anchor, window, gap) {
+        for region in regions(anchor, window, gap, margin) {
             let [x,y,available_w,available_h] = region;
             // The hourglass's slot and a pad before the text.
             let lead = if icon.is_some() { slot + pad } else { 0 };
@@ -296,8 +311,9 @@ pub fn compose(compiled: &Compiled, state: Responsiveness, anchor: Anchor, windo
                 lines[i].push((glyph,advance)); widths[i]+=advance;
             }
             let line_h=px as i32+pad;
+            let panel_min_h = (f64::from(PANEL_HEIGHT) * factor).round().max(f64::from(PANEL_HEIGHT)) as i32;
             // (Room for the hourglass inside the frame and above the accent.)
-            let h=(lines.len() as i32*line_h+2*pad).max(PANEL_HEIGHT).max(if icon.is_some() { slot+4 } else { 0 });
+            let h=(lines.len() as i32*line_h+2*pad).max(panel_min_h).max(if icon.is_some() { slot+4 } else { 0 });
             let text_w=widths.iter().copied().max().unwrap_or(0);
             let w=text_w+2*pad+lead;
             if h > available_h { continue; }
@@ -308,19 +324,43 @@ pub fn compose(compiled: &Compiled, state: Responsiveness, anchor: Anchor, windo
             let mut out=vec![solid([x,y,w,h],[245,233,198,255]),solid([x,y,w,1],[72,52,24,255]),
                 solid([x,y+h-1,w,1],[72,52,24,255]),solid([x,y,1,h],[72,52,24,255]),solid([x+w-1,y,1,h],[72,52,24,255]),
                 solid([x+1,y+h-3,w-2,2],[color[0],color[1],color[2],255])];
+            let mut cameras = vec![Camera {cells:false,..Camera::new(window)}];
             // First the hourglass, at the left inside the panel, turning
             // about its slot's middle by the viewer's clock.
             if let Some((set,(fw,fh),(ax,ay)))=icon {
                 // (Centred between the top edge and the accent line.)
                 let (ix,iy)=(x+pad,y+1+(h-4-slot)/2);
-                out.push(PlacedSprite {screen:true,view:Some(camera),phase:0,ticks_per_frame:scene::loading_cursor::TICKS_PER_FRAME,
-                    clip:Some([ix,iy.max(y+1),ix+slot,(iy+slot).min(y+h-3)]),
-                    ..PlacedSprite::new(set,ix-(fw-slot)/2-ax,iy-(fh-slot)/2-ay)});
+                let icon_clip = [ix,iy.max(y+1),ix+slot,(iy+slot).min(y+h-3)];
+                if icon_zoom == (1, 1) {
+                    out.push(PlacedSprite {screen:true,view:Some(camera),phase:0,ticks_per_frame:scene::loading_cursor::TICKS_PER_FRAME,
+                        clip:Some(icon_clip),
+                        ..PlacedSprite::new(set,ix+(base_slot-fw)/2-ax,iy+(base_slot-fh)/2-ay)});
+                } else {
+                    let icon_view = camera + 1;
+                    cameras.push(Camera {
+                        cells: false,
+                        zoom: icon_zoom,
+                        origin: (ix, iy),
+                        screen_shift: (ix, iy),
+                        hairline: true,
+                        target_clip: Some(icon_clip),
+                        ..Camera::new((slot.max(1) as u32, slot.max(1) as u32))
+                    });
+                    out.push(PlacedSprite {
+                        screen: true,
+                        view: Some(icon_view),
+                        phase: 0,
+                        ticks_per_frame: scene::loading_cursor::TICKS_PER_FRAME,
+                        clip: Some([0, 0, base_slot, base_slot]),
+                        ..PlacedSprite::new(set, (base_slot - fw) / 2 - ax, (base_slot - fh) / 2 - ay)
+                    });
+                }
             }
             // Then the text.
+            let text_top = y + 1 + ((h - 4 - lines.len() as i32 * line_h) / 2).max(pad - 1);
             for (row,line) in lines.iter().enumerate() {
                 let mut pen=x+pad+lead;
-                let baseline=y+pad+px as i32+row as i32*line_h;
+                let baseline=text_top+px as i32+row as i32*line_h;
                 for &(glyph,advance) in line {
                     let g=OutlineGlyph {font,shape:GlyphShape::Glyph(glyph),em64:px*64,advance,bold:true,italic:false,color,key:None};
                     out.push(PlacedSprite {screen:true,view:Some(camera),clip,text:Some(g),
@@ -328,7 +368,7 @@ pub fn compose(compiled: &Compiled, state: Responsiveness, anchor: Anchor, windo
                     pen+=advance;
                 }
             }
-            return Some((Camera {cells:false,..Camera::new(window)},out));
+            return Some((cameras,out));
         }
     }
     }
@@ -509,19 +549,49 @@ mod tests {
         let c=with_font_and_hourglass();
         let hourglass=c.set(ICON_SPRITE).unwrap().0;
         for (state,text) in [(Responsiveness::Busy,"Game appears busy"),(Responsiveness::Stuck,"Game appears stuck")] {
-            for (window,controls,zoom) in [((1600,900),[0,0,149,54],(1,1)),((1600,900),[800,0,298,108],(2,1)),((900,600),[0,0,224,81],(3,2))] {
-                let (_,commands)=compose(&c,state,Anchor::Beside(controls,zoom),window,0.0,0).unwrap();
+            for (window,controls,zoom,expected_slot) in [
+                ((1600,900),[0,0,149,54],(1,1),32),
+                ((1600,900),[800,0,298,108],(2,1),64),
+                ((900,600),[0,0,224,81],(3,2),48),
+            ] {
+                let (cameras,commands)=compose(&c,state,Anchor::Beside(controls,zoom),window,0.0,0).unwrap();
                 let [px,py,pw,ph]=group_bounds(&commands);
                 let icons:Vec<_>=commands.iter().enumerate().filter(|(_,s)|s.text.is_none() && s.solid.is_none()).collect();
                 assert_eq!(icons.len(),1,"one hourglass");
                 let (at,icon)=icons[0];
                 assert_eq!(icon.set,hourglass);
                 assert_eq!(icon.ticks_per_frame,scene::loading_cursor::TICKS_PER_FRAME,"turning by the viewer's clock");
-                let [l,t,r,b]=icon.clip.unwrap();
-                // Inside the parchment: off its frame, above the accent.
+                let [l,t,r,b] = if zoom == (1, 1) {
+                    assert_eq!(cameras.len(), 1);
+                    assert_eq!(icon.view, Some(0));
+                    let clip = icon.clip.unwrap();
+                    assert_eq!((icon.x,icon.y),(clip[0]+16,clip[1]+16),"it turns about its slot's middle");
+                    clip
+                } else {
+                    assert_eq!(cameras.len(), 2, "scaled hourglass uses a dedicated scaled camera");
+                    assert_eq!(cameras[1].zoom, zoom);
+                    assert_eq!(icon.view, Some(1));
+                    assert_eq!(icon.clip, Some([0, 0, 32, 32]));
+                    assert_eq!((icon.x, icon.y), (16, 16), "it turns about its 1x slot's middle");
+                    cameras[1].target_clip.unwrap()
+                };
+                // Inside the parchment: off its frame, above the accent, scaled proportionally.
                 assert!(l>px && t>py && r<px+pw && b<=py+ph-3,"{state:?} {zoom:?}: icon {:?} in panel {:?}",[l,t,r,b],[px,py,pw,ph]);
-                assert_eq!((r-l,b-t),(32,32),"the whole turning hourglass shows");
-                assert_eq!((icon.x,icon.y),(l+16,t+16),"it turns about its slot's middle");
+                assert_eq!((r-l,b-t),(expected_slot,expected_slot),"hourglass slot scales proportionally with factor");
+                // Rendered pixels of the solid hourglass fill the exact scaled slot.
+                let mut world = c.world(1, 1, false, false);
+                world.color = tile_render::ColorModel::Direct;
+                world.free = commands.clone();
+                let rendered = tile_render::reference::render_views(&world, &c.atlas, &cameras, window, 0, [0; 4]);
+                let mut icon_pixels = 0;
+                for y in t..b {
+                    for x in l..r {
+                        if rendered.get(x as u32, y as u32) == [20, 20, 20, 255] {
+                            icon_pixels += 1;
+                        }
+                    }
+                }
+                assert_eq!(icon_pixels, expected_slot * expected_slot, "{state:?} {zoom:?}: rendered hourglass fills {expected_slot}x{expected_slot}");
                 // Then the text: every glyph right of the icon, inside too.
                 let glyphs:Vec<_>=commands.iter().enumerate().filter(|(_,s)|s.text.is_some()).collect();
                 assert_eq!(glyphs.len(),text.len());
@@ -538,6 +608,12 @@ mod tests {
         // Too narrow for both: the text alone, never the icon instead.
         let (_,commands)=compose(&c,Responsiveness::Stuck,Anchor::Beside([0,0,149,54],(1,1)),(300,200),0.0,0).unwrap();
         assert_eq!(commands.iter().filter(|s|s.text.is_some()).count(),"Game appears stuck".len());
+        // With only one camera slot left before MAX_VIEWS at >1x, stays within MAX_VIEWS.
+        let last = tile_render::MAX_VIEWS as u32 - 1;
+        let (cameras, commands) = compose(&c, Responsiveness::Busy, Anchor::Window((2, 1)), (1600, 900), 0.0, last).unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert!(commands.iter().all(|s| s.view == Some(last)));
+        assert_eq!(commands.iter().filter(|s| s.text.is_some()).count(), "Game appears busy".len());
     }
     #[test]
     fn anchor_uses_real_drawn_command_bounds_at_current_ui_scale() {
@@ -547,7 +623,7 @@ mod tests {
         s.views[0].view.viewport=(500,300);
         s.views[0].overlay=vec![scene::FreeSprite {screen:true,x:4,y:6,solid:Some(scene::SolidRect {width:149,height:54,rgba:[0;4]}),..Default::default()}];
         let camera=Camera {zoom:(3,2),..cam((0,0),(500,300))};
-        assert_eq!(anchor(&c,&s,&[camera],&[Some(0)]),Anchor::Beside([6,9,223,81],(3,2)));
+        assert_eq!(anchor(&c,&s,&[camera],&[Some(0)],(1,1)),Anchor::Beside([6,9,223,81],(3,2)));
     }
 
     #[test]
@@ -559,13 +635,13 @@ mod tests {
         let world = Camera { cells: true, ..Camera::new((1600, 900)) };
         // The buttons drawn (the hint not, the mouse free).
         let cameras = [world, cam((0, 0), (1600, 900)), cam((0, 0), (149, 54))];
-        let a = anchor(&empty(), &s, &cameras, &[Some(1), Some(2), None]);
+        let a = anchor(&empty(), &s, &cameras, &[Some(1), Some(2), None], (1, 1));
         assert_eq!(a, Anchor::Beside([0, 0, 149, 54], (1, 1)));
         assert_eq!(place(a, (200, PANEL_HEIGHT), (1600, 900)), (149 + GAP, (54 - PANEL_HEIGHT) / 2));
         // In the right pane of a split, scaled twice: beside them there.
         let pane = Camera { zoom: (2, 1), ..cam((800, 0), (800, 900)) };
         let buttons = Camera { stacked: true, ..cam((0, 0), (149, 54)) };
-        let a = anchor(&empty(), &s, &[world, pane, buttons], &[None, Some(2), None]);
+        let a = anchor(&empty(), &s, &[world, pane, buttons], &[None, Some(2), None], (1, 1));
         assert_eq!(a, Anchor::Beside([800, 0, 298, 108], (2, 1)));
         assert_eq!(scale(a), (2, 1));
         assert_eq!(place(a, (400, 2 * PANEL_HEIGHT), (1600, 900)).0, 800 + 298 + GAP);
@@ -579,7 +655,7 @@ mod tests {
         s.interface.capture_hint = Some(259);
         let world = Camera { cells: true, ..Camera::new((1600, 900)) };
         let hint = cam((808, 8), (133, 38));
-        let a = anchor(&empty(), &s, &[world, hint], &[None, Some(1)]);
+        let a = anchor(&empty(), &s, &[world, hint], &[None, Some(1)], (1, 1));
         assert_eq!(a, Anchor::Beside([808, 8, 133, 38], (1, 1)));
         let (x, y) = place(a, (200, PANEL_HEIGHT), (1600, 900));
         assert_eq!((x, y), (808 + 133 + GAP, 9));
@@ -593,14 +669,41 @@ mod tests {
         // The site screen at the left, its world beside it at the right.
         let screen = cam((0, 0), (1024, 768));
         let world = Camera { cells: true, origin: (1024, 0), ..Camera::new((576, 768)) };
-        let a = anchor(&empty(), &s, &[screen, world], &[Some(0)]);
+        let a = anchor(&empty(), &s, &[screen, world], &[Some(0)], (2, 1));
         assert_eq!(a, Anchor::Inside([1024, 0, 576, 768], (1, 1)));
         assert_eq!(place(a, (200, PANEL_HEIGHT), (1600, 768)), (1024 + MARGIN, MARGIN));
-        // A screen over everything: the window's corner.
-        let a = anchor(&empty(), &s, &[screen], &[Some(0)]);
-        assert_eq!(a, Anchor::Window);
+        // A screen over everything: the window's corner at plan.frame scale.
+        let a = anchor(&empty(), &s, &[screen], &[Some(0)], (1, 1));
+        assert_eq!(a, Anchor::Window((1, 1)));
         assert_eq!(place(a, (200, PANEL_HEIGHT), (1024, 768)), (MARGIN, MARGIN));
         // Kept inside a narrow window.
         assert_eq!(place(Anchor::Beside([0, 0, 149, 54], (1, 1)), (200, PANEL_HEIGHT), (300, 200)), (0, 54 + GAP));
+    }
+
+    #[test]
+    fn window_anchor_scales_badge_and_hourglass_with_plan_frame() {
+        let c = with_font_and_hourglass();
+        let mut s = scene::Scene::default();
+        s.views = vec![view(258)];
+        s.interface.screen_view = Some(258);
+        let screen = cam((0, 0), (1024, 768));
+        for (frame_scale, window, expected_px, expected_slot, expected_margin) in [
+            ((2, 1), (1920, 1200), FONT_PX * 2, 64, MARGIN * 2),
+            ((3, 2), (960, 600), FONT_PX * 3 / 2, 48, MARGIN * 3 / 2),
+        ] {
+            let a = anchor(&c, &s, &[screen], &[Some(0)], frame_scale);
+            assert_eq!(a, Anchor::Window(frame_scale));
+            assert_eq!(scale(a), frame_scale);
+            assert_eq!(place(a, (200, PANEL_HEIGHT), window), (expected_margin, expected_margin));
+            let (cameras, commands) = compose(&c, Responsiveness::Busy, a, window, 0.0, 0).unwrap();
+            let bounds = group_bounds(&commands);
+            assert_eq!((bounds[0], bounds[1]), (expected_margin, expected_margin));
+            assert_eq!(cameras.len(), 2);
+            assert_eq!(cameras[1].zoom, frame_scale);
+            let icon_clip = cameras[1].target_clip.unwrap();
+            assert_eq!((icon_clip[2] - icon_clip[0], icon_clip[3] - icon_clip[1]), (expected_slot, expected_slot));
+            let glyph = commands.iter().find_map(|s| s.text).unwrap();
+            assert_eq!(glyph.em64, expected_px * 64);
+        }
     }
 }

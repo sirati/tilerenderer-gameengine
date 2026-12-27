@@ -180,6 +180,85 @@ mod tests {
         assert_eq!(app.layout.clean_map, settings.clean_map);
         assert_eq!(app.settings.input.capture_sensitivity, 2.5);
     }
+
+    #[test]
+    fn concurrent_input_during_plan_change_preserves_world_scale_and_camera_zoom() {
+        let world_scene = Scene {
+            seq: 1,
+            screen_size: (1920, 1200),
+            shape: scene::WorldShape { cols: 60, rows: 60, ..Default::default() },
+            views: vec![scene::ViewState {
+                id: 0,
+                view: scene::View { camera_x: 100, camera_y: 100, zoom: (1, 1), ..Default::default() },
+                overlay: vec![],
+            }],
+            focus: Some((200, 200)),
+            ..Default::default()
+        };
+
+        // Case 1: startup transition `plan: None -> Some` with `world_scale = (3, 2)`.
+        let mut app = app();
+        assert_eq!(app.plan, None);
+        assert_eq!(app.layout.world_scale, (1, 1));
+        app.shown_scene = Arc::new(world_scene.clone());
+        let mut startup_settings = app.settings.clone();
+        startup_settings.resolution.pixel_scale = 2;
+        startup_settings.resolution.base_ui_scale = 2.0;
+        startup_settings.resolution.world_scale = 1.5;
+        app.set_settings(startup_settings);
+
+        let before = Mapping::capture(&app);
+        let plan = scaling::plan((1920, 1200), (1920, 1200), &app.settings.resolution);
+        assert_eq!(plan.world, (3, 2));
+        app.plan = Some(plan);
+        app.layout.world_scale = plan.world;
+        app.layout.menu_scale = plan.menu.zoom;
+        app.layout.hud_scale = plan.frame;
+        let candidate = Mapping::capture(&app);
+        before.restore(&mut app);
+        assert_eq!(app.plan, None);
+        assert_eq!(app.layout.world_scale, (1, 1));
+
+        // Concurrent input arrives while the frame is in flight (`unchanged_input = false`).
+        app.input_revision = app.input_revision.wrapping_add(1);
+        let _ = candidate.activate(&mut app, false);
+        assert_eq!(app.plan, Some(plan));
+        assert_eq!(app.layout.world_scale, (3, 2));
+        let frame = app.layout.frame(&world_scene, plan.canvas(), (0, 0, 0, 0), vec![], None);
+        let world_cam = frame.cameras.iter().find(|c| c.cells).expect("world camera");
+        assert_eq!(world_cam.zoom, (3, 2));
+
+        // Case 2: runtime `set_settings` changing `world_scale` from (1, 1) to (3, 2)
+        // with concurrent input during presentation.
+        let mut app = self::app();
+        app.shown_scene = Arc::new(world_scene.clone());
+        let initial_plan = scaling::plan((1920, 1200), (1920, 1200), &app.settings.resolution);
+        assert_eq!(initial_plan.world, (1, 1));
+        app.plan = Some(initial_plan);
+        app.layout.world_scale = initial_plan.world;
+
+        let mut updated = app.settings.clone();
+        updated.resolution.pixel_scale = 1;
+        updated.resolution.base_ui_scale = 1.0;
+        updated.resolution.world_scale = 1.5;
+        app.set_settings(updated);
+        let before = Mapping::capture(&app);
+        let next_plan = scaling::plan((1920, 1200), (1920, 1200), &app.settings.resolution);
+        assert_eq!(next_plan.world, (3, 2));
+        app.plan = Some(next_plan);
+        app.layout.world_scale = next_plan.world;
+        let candidate = Mapping::capture(&app);
+        before.restore(&mut app);
+        assert_eq!(app.layout.world_scale, (1, 1));
+
+        app.input_revision = app.input_revision.wrapping_add(1);
+        let _ = candidate.activate(&mut app, false);
+        assert_eq!(app.plan, Some(next_plan));
+        assert_eq!(app.layout.world_scale, (3, 2));
+        let frame = app.layout.frame(&world_scene, next_plan.canvas(), (0, 0, 0, 0), vec![], None);
+        let world_cam = frame.cameras.iter().find(|c| c.cells).expect("world camera");
+        assert_eq!(world_cam.zoom, (3, 2));
+    }
 }
 
 pub(crate) enum Completion {

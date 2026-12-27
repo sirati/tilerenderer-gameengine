@@ -10454,6 +10454,7 @@ impl Layout {
         self.bounds = frame.bounds;
         self.interface_shown = frame.interface_shown;
         self.driver_screen = frame.driver_screen;
+        self.world_scale = frame.world_scale;
         self.menu_scale = frame.menu_scale;
         self.hud_scale = frame.hud_scale;
         self.window_pixel_scale = frame.window_pixel_scale;
@@ -10501,5 +10502,15 @@ mod presented_mapping_tests {
         assert_eq!(active.keys_down, [17, 65]);
         assert_eq!(active.window, (640, 480));
         assert_eq!(active.interface, [[50, 60, 70, 80]]);
+    }
+
+    #[test]
+    fn presenting_a_frame_installs_its_world_scale() {
+        let mut active = Layout::default();
+        assert_eq!(active.world_scale, (1, 1));
+        let mut submitted = active.clone();
+        submitted.world_scale = (3, 2);
+        active.adopt_presented_mapping(submitted);
+        assert_eq!(active.world_scale, (3, 2));
     }
 }

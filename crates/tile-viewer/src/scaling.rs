@@ -737,8 +737,17 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
         let into = |at: i32, len: i32, lo: i32, side: i32| if len <= side { at.clamp(lo, lo + side - len) - at } else { 0 };
         Affine { to: (piece.to.0 + into(x, w, region[0], region[2]), piece.to.1 + into(y, h, region[1], region[3])), ..piece }
     };
+    let over_world = frame.cameras.iter().any(|c| c.cells);
     let menu_rects: Vec<[i32; 4]> = scene.views.iter().enumerate().filter(|(i, v)| v.view.interface_only && v.view.menu && frame.view_cameras.get(*i).copied().flatten().is_some_and(|c| !frame.placed.contains(&c))).map(|(_, v)| v).flat_map(|v| v.overlay.iter().filter_map(&rect_of)).collect();
-    let menu_box = content_bounds(&menu_rects, plan.screen);
+    let raw_menu_box = content_bounds(&menu_rects, plan.screen);
+    // Over an active world camera with no named screen or screen_view, do not
+    // let a stray wide/bottom HUD strip in MENU_VIEW shrink `menu.zoom` to
+    // ~1x, hijack `loading_bar`, or turn a map popup into a shrunk 1x modal.
+    let stray_world_menu = over_world
+        && parts.screen.is_none()
+        && parts.screen_view.is_none()
+        && raw_menu_box.is_some_and(|b| is_stray_world_menu_strip(b, plan.screen));
+    let menu_box = raw_menu_box.filter(|_| !stray_world_menu);
     // (About the middle, but moved as little as needed to be whole on the
     // canvas: e.g. a menu at the top of a screen larger than the canvas.)
     let fits = plan.fit_menus || parts.menu_fit;
@@ -768,16 +777,7 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
     // (The popup placed: the dialog on top, with what is attached to it,
     // its combo box's open list: `scene::Interface::placed_popup`.)
     let placed_popup = parts.placed_popup();
-    // Over an active world camera with no named screen or screen_view, do not
-    // let a stray wide/bottom HUD strip in MENU_VIEW turn a map popup into a
-    // shrunk 1x modal.
-    let over_world = frame.cameras.iter().any(|c| c.cells);
-    let stray_world_menu = over_world
-        && parts.screen.is_none()
-        && parts.screen_view.is_none()
-        && menu_box.is_some_and(|b| is_stray_world_menu_strip(b, plan.screen));
-    let modal_menu_box = menu_box.filter(|_| !stray_world_menu);
-    let modal = placed_popup.filter(|_| popup_at.is_none() && !on_screen && (parts.screen.is_some() || parts.screen_view.is_some() || modal_menu_box.is_some()));
+    let modal = placed_popup.filter(|_| popup_at.is_none() && !on_screen && (parts.screen.is_some() || parts.screen_view.is_some() || menu_box.is_some()));
     let camera_of = |id: u32| scene.views.iter().position(|v| v.id == id)
         .and_then(|i| frame.view_cameras.get(i).copied().flatten())
         .map(|c| frame.cameras[c as usize])
@@ -798,13 +798,13 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
         // A screen of its own over a menu, as large as that menu (a game's
         // 1024 by 768 screens over its title, wherever it draws them): in
         // the menu's place, as the menu is shown, not as a dialog.
-        let piece = if let Some(b) = modal_menu_box.filter(|b| (b[2], b[3]) == (w, h)) {
+        let piece = if let Some(b) = menu_box.filter(|b| (b[2], b[3]) == (w, h)) {
             Affine { from: o, to: menu.apply((b[0], b[1])), zoom: menu.zoom }
         } else {
             let zoom = fit_at_most(modal_zoom, Some([o.0, o.1, w, h]), region_size(Some(modal_region)));
             Affine { from: o, to: modal_place((scaled(w as i64, zoom) as i32, scaled(h as i64, zoom) as i32), modal_region), zoom }
         };
-        log_modal_place([o.0, o.1, w, h], modal_menu_box, &menu_rects, piece);
+        log_modal_place([o.0, o.1, w, h], menu_box, &menu_rects, piece);
         piece
     };
     let anchored = |id| frame.popup_places.iter().find(|(view, _)| *view == id).map(|(_, place)| *place)
@@ -866,7 +866,6 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
         let camera = frame.cameras[frame.view_cameras.get(i).copied().flatten()? as usize];
         (camera.viewport.0 > 0 && camera.viewport.1 > 0).then_some((q.view, q.serial, q.button, camera))
     }).collect();
-    let over_world = frame.cameras.iter().any(|c| c.cells);
     let queue_region = if over_world { canvas_rect } else { modal_region };
     let queue_zoom = |camera: &Camera| fit_at_most(if over_world { plan.menu.zoom } else { menu.zoom },
         Some([0, 0, camera.viewport.0 as i32, camera.viewport.1 as i32]), region_size(Some(queue_region)));
@@ -926,12 +925,20 @@ pub fn arrange_panned(plan: &Plan, scene: &Scene, frame: &mut layout::Frame, pan
             pieces[c] = Some(Affine { from: o, to: at, zoom });
             continue;
         }
-        // The loading bar: where the menu it was cut out of puts it, moved
-        // clear of the popups below (`bar_clear_of`).
+        // The loading bar: where the menu it was cut out of puts it, or over a
+        // world / without a menu scaled at `plan.frame` about the screen
+        // middle, moved clear of the popups below (`bar_clear_of`).
         if parts.loading_bar == Some(v.id) {
-            pieces[c] = Some(if menu_box.is_some() { menu } else { middle }.at(o));
+            let r = [o.0, o.1, size.0 as i32, size.1 as i32];
+            let piece = if menu_box.is_some() {
+                menu.at(o)
+            } else {
+                let zoom = fit_at_most(plan.frame, Some(r), region_size(menu_region));
+                Affine { zoom, ..plan.menu }.at(o)
+            };
+            pieces[c] = Some(piece);
             clips[c] = menu_region;
-            bar = Some((c, [o.0, o.1, size.0 as i32, size.1 as i32]));
+            bar = Some((c, r));
             continue;
         }
         // (Where the layout put it: moved parts about their own place.)
@@ -1468,7 +1475,18 @@ fn panels(screen: (u32, u32), sprites: &[FreeSprite], rect_of: &impl Fn(&FreeSpr
     let rects: Vec<[i32; 4]> = sprites.iter().map(|s| rect_of(s).unwrap_or([s.x, s.y, 1, 1])).collect();
     let mut apart: Vec<bool> = (0..rects.len()).map(apart).collect();
     if apart.iter().all(|&a| a) { apart.fill(false); }
-    // Union-find over sprites whose rectangles (grown by the gap) touch.
+    let is_backdrop = |r: &[i32; 4]| {
+        screen.0 > 0
+            && screen.1 > 0
+            && r[0] <= 0
+            && r[1] <= 0
+            && r[0].saturating_add(r[2]) >= screen.0 as i32
+            && r[1].saturating_add(r[3]) >= screen.1 as i32
+    };
+    let backdrop: Vec<bool> = rects.iter().map(is_backdrop).collect();
+    // Union-find over non-backdrop sprites whose rectangles (grown by the gap) touch.
+    // Full-screen backdrops are excluded so they cannot merge corner HUD panels
+    // into one full-screen panel and collapse HUD scaling to 1x.
     let mut parent: Vec<usize> = (0..rects.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -1481,7 +1499,7 @@ fn panels(screen: (u32, u32), sprites: &[FreeSprite], rect_of: &impl Fn(&FreeSpr
         a[0] - PANEL_GAP < b[0] + b[2] && b[0] - PANEL_GAP < a[0] + a[2] && a[1] - PANEL_GAP < b[1] + b[3] && b[1] - PANEL_GAP < a[1] + a[3]
     };
     // Sweep line along ascending x gives bit-exact connected components in O(N log N).
-    let mut order: Vec<usize> = (0..rects.len()).filter(|&i| !apart[i]).collect();
+    let mut order: Vec<usize> = (0..rects.len()).filter(|&i| !apart[i] && !backdrop[i]).collect();
     order.sort_unstable_by_key(|&i| (rects[i][0], i));
     let mut active: Vec<usize> = Vec::new();
     for i in order {
@@ -1496,34 +1514,35 @@ fn panels(screen: (u32, u32), sprites: &[FreeSprite], rect_of: &impl Fn(&FreeSpr
         active.push(i);
     }
     let mut panel_rects: std::collections::BTreeMap<usize, Vec<[i32; 4]>> = Default::default();
-    for (i, r) in rects.iter().enumerate().filter(|&(i, _)| !apart[i]) {
+    for (i, r) in rects.iter().enumerate().filter(|&(i, _)| !apart[i] && !backdrop[i]) {
         let k = root(&mut parent, i);
         panel_rects.entry(k).or_default().push(*r);
     }
-    // Per panel: its anchor.
+    // Per non-backdrop panel: its anchor.
     let anchor: std::collections::BTreeMap<usize, (u8, u8)> = panel_rects
         .iter()
         .map(|(&k, rs)| (k, anchor_of(bounding(rs).unwrap_or_default(), screen)))
         .collect();
-    let mut anchors: Vec<((u8, u8), Vec<[i32; 4]>)> = Vec::new();
+    let mut anchors: Vec<((u8, u8), bool, Vec<[i32; 4]>)> = Vec::new();
     let mut of_sprite = Vec::with_capacity(rects.len());
     for (i, r) in rects.iter().enumerate() {
         if apart[i] {
             of_sprite.push(usize::MAX);
             continue;
         }
-        let a = anchor[&root(&mut parent, i)];
-        let k = match anchors.iter().position(|(x, _)| *x == a) {
+        let is_bg = backdrop[i];
+        let a = if is_bg { (1, 1) } else { anchor[&root(&mut parent, i)] };
+        let k = match anchors.iter().position(|(x, bg, _)| *x == a && *bg == is_bg) {
             Some(k) => k,
             None => {
-                anchors.push((a, Vec::new()));
+                anchors.push((a, is_bg, Vec::new()));
                 anchors.len() - 1
             }
         };
-        anchors[k].1.push(*r);
+        anchors[k].2.push(*r);
         of_sprite.push(k);
     }
-    let anchors = anchors.into_iter().map(|(a, rs)| (a, bounding(&rs).unwrap_or_default())).collect();
+    let anchors = anchors.into_iter().map(|(a, _, rs)| (a, bounding(&rs).unwrap_or_default())).collect();
     (anchors, of_sprite)
 }
 
@@ -4255,5 +4274,252 @@ mod tests {
         let popup_piece = shown.iter().find(|s| s.driver == popup_rect).expect("popup piece");
         assert!(!popup_piece.is_modal(), "stray HUD strip must not classify map popup as a shrunk menu modal");
         assert!(popup_piece.rect[2] > 900 && popup_piece.rect[3] > 600, "popup must render at ~2.5x, got {:?}", popup_piece.rect);
+    }
+
+    #[test]
+    fn loading_bar_over_world_scales_at_frame_ratio_and_clears_popups() {
+        use scene::{SolidRect, View, ViewState, WorldShape};
+        const BAR: u32 = 0xFFFF_0100;
+        let screen = (1920u32, 1200u32);
+        let bar = [842, 588, 236, 24];
+        let solid = |[x, y, w, h]: [i32; 4]| FreeSprite {
+            x,
+            y,
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(SolidRect { width: w as u32, height: h as u32, rgba: [255; 4] }),
+            ..Default::default()
+        };
+        let scene = Scene {
+            views: vec![
+                ViewState { id: 0, view: View { camera_x: 100, camera_y: 100, zoom: (1, 1), ..Default::default() }, overlay: vec![] },
+                ViewState {
+                    id: BAR,
+                    view: View { interface_only: true, origin: (bar[0], bar[1]), viewport: (bar[2] as u32, bar[3] as u32), ..Default::default() },
+                    overlay: vec![solid(bar)],
+                },
+            ],
+            shape: WorldShape { cols: 60, rows: 60, wrap_x: true, wrap_y: false },
+            interface: scene::Interface { loading_bar: Some(BAR), ..Default::default() },
+            screen_size: screen,
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+
+        for (pixel_scale, base_ui_scale, frame_scale, expected_canvas, expected_zoom) in [
+            (1u32, 2.0f32, 1.0f32, (1920u32, 1200u32), (2u32, 1u32)),
+            (2u32, 2.0f32, 1.5f32, (960u32, 600u32), (3u32, 2u32)),
+        ] {
+            let settings = Resolution { pixel_scale, base_ui_scale, frame_scale, ..Default::default() };
+            let p = plan(screen, screen, &settings).for_scene(&scene, rect_of);
+            assert_eq!(p.canvas(), expected_canvas);
+            assert_eq!(p.frame, expected_zoom);
+            let mut l = layout::Layout::default();
+            l.driver_screen = Some(p.screen);
+            l.world_scale = p.world;
+            l.menu_scale = p.menu.zoom;
+            l.hud_scale = p.frame;
+            let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+            let _ = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+            let bar_cam = f.cameras[f.view_cameras[1].expect("bar camera") as usize];
+            assert_eq!(bar_cam.zoom, expected_zoom, "pixel_scale={pixel_scale} must scale over-world loading_bar at plan.frame");
+            assert_ne!(bar_cam.zoom, (1, 1));
+            // Centered on the canvas.
+            let center_x = bar_cam.origin.0 + bar_cam.viewport.0 as i32 / 2;
+            let center_y = bar_cam.origin.1 + bar_cam.viewport.1 as i32 / 2;
+            assert!((center_x - expected_canvas.0 as i32 / 2).abs() <= 1, "centered x: {bar_cam:?}");
+            assert!((center_y - expected_canvas.1 as i32 / 2).abs() <= 1, "centered y: {bar_cam:?}");
+
+            // With a popup at screen center over the world, the scaled bar moves clear of it.
+            let popup = [760, 500, 400, 200];
+            let mut with_popup = scene.clone();
+            with_popup.views.push(ViewState {
+                id: 257,
+                view: View { interface_only: true, origin: (popup[0], popup[1]), viewport: (popup[2] as u32, popup[3] as u32), ..Default::default() },
+                overlay: vec![solid(popup)],
+            });
+            with_popup.interface.popup = Some(257);
+            let p2 = plan(screen, screen, &settings).for_scene(&with_popup, rect_of);
+            let mut l2 = layout::Layout::default();
+            l2.driver_screen = Some(p2.screen);
+            l2.world_scale = p2.world;
+            l2.menu_scale = p2.menu.zoom;
+            l2.hud_scale = p2.frame;
+            let mut f2 = l2.frame(&with_popup, p2.canvas(), (0, 0, 0, 0), vec![], None);
+            let _ = arrange_panned(&p2, &with_popup, &mut f2, &mut l2.menu_pan, rect_of);
+            let bar_cam2 = f2.cameras[f2.view_cameras[1].expect("bar camera") as usize];
+            let pop_cam2 = f2.cameras[f2.view_cameras[2].expect("popup camera") as usize];
+            assert_eq!(bar_cam2.zoom, expected_zoom);
+            let br = [bar_cam2.origin.0, bar_cam2.origin.1, bar_cam2.viewport.0 as i32, bar_cam2.viewport.1 as i32];
+            let pr = [pop_cam2.origin.0, pop_cam2.origin.1, pop_cam2.viewport.0 as i32, pop_cam2.viewport.1 as i32];
+            let meets = br[0] < pr[0] + pr[2] && pr[0] < br[0] + br[2] && br[1] < pr[1] + pr[3] && pr[1] < br[1] + br[3];
+            assert!(!meets, "scaled over-world bar {br:?} must clear popup {pr:?}");
+        }
+    }
+
+    #[test]
+    fn loading_bar_over_menu_keeps_menu_zoom() {
+        use scene::{SolidRect, View, ViewState};
+        const BAR: u32 = 0xFFFF_0100;
+        let screen = (1920u32, 1200u32);
+        let menu = [448, 216, 1024, 768];
+        let bar = [842, 588, 236, 24];
+        let solid = |[x, y, w, h]: [i32; 4]| FreeSprite {
+            x,
+            y,
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(SolidRect { width: w as u32, height: h as u32, rgba: [255; 4] }),
+            ..Default::default()
+        };
+        let scene = Scene {
+            views: vec![
+                ViewState { id: 255, view: View { interface_only: true, menu: true, ..Default::default() }, overlay: vec![solid(menu)] },
+                ViewState {
+                    id: BAR,
+                    view: View { interface_only: true, origin: (bar[0], bar[1]), viewport: (bar[2] as u32, bar[3] as u32), ..Default::default() },
+                    overlay: vec![solid(bar)],
+                },
+            ],
+            interface: scene::Interface { loading_bar: Some(BAR), ..Default::default() },
+            screen_size: screen,
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+        let settings = Resolution { pixel_scale: 1, base_ui_scale: 2.0, frame_scale: 1.0, scale_menus: true, menu_scale_percent: 100.0, ..Default::default() };
+        let p = plan(screen, screen, &settings).for_scene(&scene, rect_of);
+        assert_ne!(p.menu.zoom, p.frame);
+        let mut l = layout::Layout::default();
+        l.driver_screen = Some(p.screen);
+        l.menu_scale = p.menu.zoom;
+        l.hud_scale = p.frame;
+        let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+        let _ = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+        let menu_cam = f.cameras[f.view_cameras[0].expect("menu camera") as usize];
+        let bar_cam = f.cameras[f.view_cameras[1].expect("bar camera") as usize];
+        assert_eq!(bar_cam.zoom, menu_cam.zoom);
+        assert_eq!(bar_cam.zoom, p.menu.zoom);
+    }
+
+    #[test]
+    fn stray_wide_bottom_menu_strip_over_world_does_not_collapse_loading_bar_or_menu() {
+        use scene::{SolidRect, View, ViewState, WorldShape};
+        const BAR: u32 = 0xFFFF_0100;
+        let screen = (1920u32, 1200u32);
+        let strip = [5, 1045, 1915, 154];
+        let bar = [842, 588, 236, 24];
+        let solid = |[x, y, w, h]: [i32; 4]| FreeSprite {
+            x,
+            y,
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(SolidRect { width: w as u32, height: h as u32, rgba: [255; 4] }),
+            ..Default::default()
+        };
+        let scene = Scene {
+            views: vec![
+                ViewState { id: 0, view: View { camera_x: 100, camera_y: 100, zoom: (1, 1), ..Default::default() }, overlay: vec![] },
+                ViewState { id: 255, view: View { interface_only: true, menu: true, ..Default::default() }, overlay: vec![solid(strip)] },
+                ViewState {
+                    id: BAR,
+                    view: View { interface_only: true, origin: (bar[0], bar[1]), viewport: (bar[2] as u32, bar[3] as u32), ..Default::default() },
+                    overlay: vec![solid(bar)],
+                },
+            ],
+            shape: WorldShape { cols: 60, rows: 60, wrap_x: true, wrap_y: false },
+            interface: scene::Interface { loading_bar: Some(BAR), ..Default::default() },
+            screen_size: screen,
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+        let settings = Resolution { pixel_scale: 1, base_ui_scale: 2.0, frame_scale: 1.0, scale_menus: true, menu_scale_percent: 100.0, ..Default::default() };
+        let base_plan = plan(screen, screen, &settings);
+        let p = base_plan.for_scene(&scene, rect_of);
+        assert_eq!(p.menu_bounds, None);
+        assert_eq!(p.menu.zoom, base_plan.menu.zoom);
+
+        let mut l = layout::Layout::default();
+        l.driver_screen = Some(p.screen);
+        l.world_scale = p.world;
+        l.menu_scale = p.menu.zoom;
+        l.hud_scale = p.frame;
+        let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+        let _ = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+        let menu_cam = f.cameras[f.view_cameras[1].expect("menu camera") as usize];
+        let bar_cam = f.cameras[f.view_cameras[2].expect("bar camera") as usize];
+        assert_eq!(menu_cam.zoom, p.menu.zoom, "stray strip must not shrink menu.zoom to ~1x");
+        assert_eq!(bar_cam.zoom, p.frame, "stray strip must not hijack loading_bar");
+        assert_eq!(bar_cam.zoom, (2, 1));
+    }
+
+    #[test]
+    fn full_screen_backdrop_in_interface_view_does_not_merge_or_collapse_hud_panels() {
+        use scene::{SolidRect, View, ViewState, WorldShape};
+        let screen = (1920u32, 1200u32);
+        let backdrop = [0, 0, 1920, 1200];
+        let left_panel = [5, 1092, 240, 108];
+        let right_panel = [1621, 1045, 299, 154];
+        let center_panel = [860, 560, 200, 80];
+        let solid = |[x, y, w, h]: [i32; 4]| FreeSprite {
+            x,
+            y,
+            screen: true,
+            after_pass: u32::MAX,
+            solid: Some(SolidRect { width: w as u32, height: h as u32, rgba: [255; 4] }),
+            ..Default::default()
+        };
+        let rect_of = |s: &FreeSprite| s.solid.map(|r| [s.x, s.y, r.width as i32, r.height as i32]);
+
+        // Direct `panels()` check: backdrop stays separate from corner panels AND
+        // separate from a non-backdrop center panel that also anchors at (1, 1).
+        let sprites = [solid(backdrop), solid(left_panel), solid(right_panel), solid(center_panel)];
+        let (anchors, of_sprite) = panels(screen, &sprites, &rect_of, &|_| false);
+        assert_eq!(anchors.len(), 4);
+        assert_eq!(of_sprite, [0, 1, 2, 3]);
+        assert_eq!(anchors[0], ((1, 1), backdrop));
+        assert_eq!(anchors[1], ((0, 2), left_panel));
+        assert_eq!(anchors[2], ((2, 2), right_panel));
+        assert_eq!(anchors[3], ((1, 1), center_panel));
+
+        // Full `arrange_panned()` check at pixel_scale=1 (frame=2/1) and pixel_scale=2 (frame=3/2).
+        let scene = Scene {
+            views: vec![
+                ViewState { id: 0, view: View { camera_x: 100, camera_y: 100, zoom: (1, 1), ..Default::default() }, overlay: vec![] },
+                ViewState {
+                    id: 254,
+                    view: View { interface_only: true, ..Default::default() },
+                    overlay: vec![solid(backdrop), solid(left_panel), solid(right_panel), solid(center_panel)],
+                },
+            ],
+            shape: WorldShape { cols: 60, rows: 60, wrap_x: true, wrap_y: false },
+            screen_size: screen,
+            ..Default::default()
+        };
+        for (pixel_scale, base_ui_scale, frame_scale, expected_frame, expected_bg_zoom) in [
+            (1u32, 2.0f32, 1.0f32, (2u32, 1u32), (1u32, 1u32)),
+            (2u32, 2.0f32, 1.5f32, (3u32, 2u32), (1u32, 2u32)),
+        ] {
+            let settings = Resolution { pixel_scale, base_ui_scale, frame_scale, ..Default::default() };
+            let p = plan(screen, screen, &settings).for_scene(&scene, rect_of);
+            assert_eq!(p.frame, expected_frame);
+            let mut l = layout::Layout::default();
+            l.driver_screen = Some(p.screen);
+            l.world_scale = p.world;
+            l.menu_scale = p.menu.zoom;
+            l.hud_scale = p.frame;
+            let mut f = l.frame(&scene, p.canvas(), (0, 0, 0, 0), vec![], None);
+            let arranged = arrange_panned(&p, &scene, &mut f, &mut l.menu_pan, rect_of);
+            let (_, cam_ids) = arranged.overlay_cameras.iter().find(|(idx, _)| *idx == 1).expect("panelled interface view");
+            assert_eq!(cam_ids.len(), 4);
+            let (bg_id, left_id, right_id, center_id) = (cam_ids[0], cam_ids[1], cam_ids[2], cam_ids[3]);
+            // Painter order: backdrop camera is drawn strictly before all later panels.
+            assert!(bg_id < left_id && bg_id < right_id && bg_id < center_id, "backdrop must precede later panels: {cam_ids:?}");
+            // Backdrop fits canvas; corner and center panels keep plan.frame.
+            assert_eq!(f.cameras[bg_id as usize].zoom, expected_bg_zoom);
+            assert_eq!(f.cameras[bg_id as usize].viewport, p.canvas());
+            assert_eq!(f.cameras[left_id as usize].zoom, expected_frame);
+            assert_eq!(f.cameras[right_id as usize].zoom, expected_frame);
+            assert_eq!(f.cameras[center_id as usize].zoom, expected_frame);
+        }
     }
 }

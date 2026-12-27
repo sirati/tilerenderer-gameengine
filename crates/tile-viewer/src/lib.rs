@@ -1472,6 +1472,7 @@ fn render_planned_inner(
     layout.apply_settings(settings);
     layout.grid_step = compiled.step;
     layout.driver_screen = Some(plan.screen);
+    layout.world_scale = plan.world;
     layout.menu_scale = plan.menu.zoom;
     layout.hud_scale = plan.frame;
     layout.window_pixel_scale = plan.factor();
@@ -1495,7 +1496,7 @@ fn render_planned_inner(
     let mut world = scene_world_arranged(compiled, scene, &frame.view_cameras, &arranged.overlay_cameras);
     let mut cameras = frame.cameras.clone();
     if let Some(n) = render_errors {
-        let (corner, scale) = render_error_notice::corner(host_status::anchor(compiled, scene, &frame.cameras, &frame.view_cameras));
+        let (corner, scale) = render_error_notice::corner(host_status::anchor(compiled, scene, &frame.cameras, &frame.view_cameras, plan.frame));
         let lines = render_error_notice::message_lines(compiled, scene, &frame.cameras, &frame.view_cameras, &arranged.overlay_cameras, corner, scale);
         if let Some((camera, sprites)) = render_error_notice::compose(compiled, n, corner, scale, &lines, plan.canvas(), cameras.len() as u32) {
             world.free.extend(sprites);
@@ -4715,6 +4716,7 @@ impl App {
             let bounds = world_bounds(layout_compiled, scene);
             self.layout.grid_step = self.compiled.step;
             self.layout.driver_screen = Some(plan.screen);
+            self.layout.world_scale = plan.world;
             self.layout.menu_scale = plan.menu.zoom;
             self.layout.hud_scale = plan.frame;
             self.layout.window_pixel_scale = plan.factor();
@@ -5066,16 +5068,16 @@ impl App {
         let stale = host_status::stale(host, Instant::now());
         self.host_status.note(responsiveness, stale);
         if responsiveness != host_status::Responsiveness::Answering && cameras.len() < tile_render::MAX_VIEWS {
-            let anchor = host_status::anchor(&self.compiled, scene, &arranged.cameras, &arranged.view_cameras);
-            if let Some((camera, sprites)) = host_status::compose(&self.compiled, responsiveness, anchor, window, seconds, cameras.len() as u32) {
+            let anchor = host_status::anchor(&self.compiled, scene, &arranged.cameras, &arranged.view_cameras, plan.frame);
+            if let Some((badge_cameras, sprites)) = host_status::compose(&self.compiled, responsiveness, anchor, window, seconds, cameras.len() as u32) {
                 markers.extend(sprites);
-                cameras.push(camera);
+                cameras.extend(badge_cameras);
             }
         }
         // Render errors of the last second, in the game's message area
         // below its messages (`render_error_notice`).
         if let Some(n) = self.render_error_notice.value().filter(|_| cameras.len() < tile_render::MAX_VIEWS) {
-            let (corner, scale) = render_error_notice::corner(host_status::anchor(&self.compiled, scene, &arranged.cameras, &arranged.view_cameras));
+            let (corner, scale) = render_error_notice::corner(host_status::anchor(&self.compiled, scene, &arranged.cameras, &arranged.view_cameras, plan.frame));
             let lines = render_error_notice::message_lines(&self.compiled, scene, &arranged.cameras, &arranged.view_cameras, &self.drawn_overlay, corner, scale);
             if let Some((camera, sprites)) = render_error_notice::compose(&self.compiled, n, corner, scale, &lines, window, cameras.len() as u32) {
                 markers.extend(sprites);
@@ -6485,6 +6487,56 @@ mod patch_and_growth_tests {
         assert_eq!(after_inc.get(5, 1), [20, 220, 20, 255]);
         assert_eq!(after_inc.get(9, 1), [220, 20, 20, 255]);
         assert_eq!(after_inc.get(13, 1), [240, 220, 20, 255]);
+    }
+
+    #[test]
+    fn gpu_render_planned_applies_world_scale_to_world_scene() {
+        struct TwoTileLoader;
+        impl render_desc::ImageLoader for TwoTileLoader {
+            fn load(&self, source: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                match source {
+                    "tiles" => Ok(vec![RgbaImage::from_fn(8, 4, |x, _| {
+                        if x < 4 { [220, 40, 40, 255] } else { [40, 180, 60, 255] }
+                    })]),
+                    other => Err(format!("unexpected source {other}")),
+                }
+            }
+        }
+        let desc = render_desc::Description::parse(
+            "grid = { layout = 'orthogonal', step = [4, 4] }\n\
+             [images.tiles]\nsource = 'tiles'\n\
+             [sheets.tiles]\nimage = 'tiles'\ncell = [4, 4]\ngrid = [2, 1]\n\
+             [[layers]]\nname = 'ground'\nsets = ['tiles/*']\n",
+        )
+        .unwrap();
+        let compiled = desc.compile(&TwoTileLoader, 64).unwrap();
+        // 8x8 world with a single 4x4 red tile surrounded by 4x4 green tiles.
+        let mut values = vec![2u32; 64];
+        values[3 * 8 + 3] = 1;
+        let scene = Scene {
+            seq: 1,
+            assets: 1,
+            screen_size: (32, 32),
+            shape: scene::WorldShape { cols: 8, rows: 8, ..Default::default() },
+            layers: vec![scene::LayerCells { values, phases: None, offsets: None }],
+            views: vec![scene::ViewState {
+                id: 0,
+                view: scene::View { camera_x: 0, camera_y: 0, zoom: (1, 1), ..Default::default() },
+                overlay: vec![],
+            }],
+            focus: Some((14, 14)),
+            ..Default::default()
+        };
+        let gpu = tile_render::Headless::new().expect("GPU test requires an available adapter");
+        let config = ViewerConfig::default();
+        let layout_settings = viewer_settings::Layout::default();
+        let res_1x = viewer_settings::Resolution { world_scale: 1.0, ..Default::default() };
+        let res_2x = viewer_settings::Resolution { world_scale: 2.0, ..Default::default() };
+        let img_1x = render_planned(&gpu, &compiled, &scene, (32, 32), &res_1x, &layout_settings, &config);
+        let img_2x = render_planned(&gpu, &compiled, &scene, (32, 32), &res_2x, &layout_settings, &config);
+        let red_pixels = |img: &RgbaImage| img.pixels.iter().filter(|p| p[0] > 200 && p[1] < 80 && p[2] < 80).count();
+        assert_eq!(red_pixels(&img_1x), 16, "1x world_scale renders one 4x4 tile as 16 pixels");
+        assert_eq!(red_pixels(&img_2x), 64, "2x world_scale renders one 4x4 tile at (2, 1) as 8x8 = 64 pixels");
     }
 }
 

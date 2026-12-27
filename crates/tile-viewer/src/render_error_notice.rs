@@ -46,7 +46,7 @@ pub fn corner(anchor: Anchor) -> ([i32; 4], (u32, u32)) {
     match anchor {
         Anchor::Beside(r, n) => (r, n),
         Anchor::Inside([x, y, _, _], n) => ([x + scaled(MARGIN, n), y + scaled(MARGIN, n), 0, 0], n),
-        Anchor::Window => ([MARGIN, MARGIN, 0, 0], (1, 1)),
+        Anchor::Window(n) => ([scaled(MARGIN, n), scaled(MARGIN, n), 0, 0], n),
     }
 }
 
@@ -272,6 +272,27 @@ mod tests {
             assert_eq!(g.em64, FONT_PX * 64 * scale.0, "{scale:?}");
             assert_eq!((g.color, sprites[0].text.unwrap().color), (COLOR, SHADOW), "the shadow first");
             assert!(sprites.iter().all(|s| s.view == Some(5) && s.screen));
+        }
+    }
+
+    #[test]
+    fn window_anchor_notice_scales_with_plan_frame() {
+        struct Empty;
+        impl render_desc::ImageLoader for Empty {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<tile_render::RgbaImage>, String> { Err("no art".into()) }
+        }
+        let c = render_desc::Description::parse("[grid]\nlayout=\"orthogonal\"\nstep=[1,1]\n").unwrap().compile_layout(&Empty, 16).unwrap();
+        let text = render_errors::notice_text(2);
+        for (frame_scale, window, expected_px) in [
+            ((2, 1), (1920, 1200), FONT_PX * 2),
+            ((3, 2), (960, 600), FONT_PX * 3 / 2),
+        ] {
+            let (rect, scale) = corner(Anchor::Window(frame_scale));
+            assert_eq!(scale, frame_scale);
+            assert_eq!(rect, [scaled(MARGIN, frame_scale), scaled(MARGIN, frame_scale), 0, 0]);
+            let (_, sprites) = compose(&c, 2, rect, scale, &[], window, 5).unwrap();
+            let g = sprites[text.len()].text.unwrap();
+            assert_eq!(g.em64, expected_px * 64, "{frame_scale:?}");
         }
     }
 }
